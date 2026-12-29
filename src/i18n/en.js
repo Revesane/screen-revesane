@@ -8,6 +8,7 @@
 })(typeof self !== "undefined" ? self : globalThis, function () {
   "use strict";
   return {
+    "В версии 0.4.2 исправлено меню трея: правый клик по значку снова открывает команды, включая «Выйти из программы».": "Version 0.4.2 restores the tray menu: right-clicking the icon again opens commands including Exit.",
     "Быстрое сохранение совместимых MP4 включено по умолчанию. Отдельную копию High можно сделать из меню записи.": "Fast saving is enabled for compatible MP4 files. Export a separate High copy from the recording menu.",
     "Очистка перемещает в корзину только проверенные файлы новой версии. Ваши прежние записи доступны в библиотеке.": "Cleanup moves only verified files created by this version to the recycle bin. Existing recordings remain available.",
     "Если выбранное окно исчезло, захват прервётся. При ошибке записи приложение сохранит доступную часть файла.": "Capture stops if the selected window disappears. If a write fails, the available part is retained.",

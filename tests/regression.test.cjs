@@ -14,15 +14,16 @@ fs.mkdirSync(out);
 const log={info(){},warn(){},error(){}};
 const appEvents={};
 const app={getPath:()=>root,commandLine:{appendSwitch(){}},requestSingleInstanceLock:()=>true,
-  getLocale:()=>"ru",whenReady:()=>new Promise(()=>{}),on:(name,cb)=>{appEvents[name]=cb}};
+  getLocale:()=>"ru",whenReady:()=>new Promise(()=>{}),on:(name,cb)=>{appEvents[name]=cb},quit(){}};
 const display={id:1,bounds:{width:2560,height:1440,x:0,y:0},scaleFactor:1};
-const electron={app,desktopCapturer:{},session:{defaultSession:{}},screen:{getAllDisplays:()=>[display],getPrimaryDisplay:()=>display,getCursorScreenPoint:()=>({x:0,y:0})},
+const electron={app,Menu:{buildFromTemplate:tpl=>{for(const item of tpl){if(!item.label&&!item.type)throw Error("Invalid menu item: label or type is required");}return {items:tpl};}},
+  desktopCapturer:{},session:{defaultSession:{}},screen:{getAllDisplays:()=>[display],getPrimaryDisplay:()=>display,getCursorScreenPoint:()=>({x:0,y:0})},
   ipcMain:{handle(){},on(){}},dialog:{showMessageBox:async()=>({response:1})},shell:{trashItem:async f=>fsp.rename(f,f+".trashed")}};
 const file=path.resolve(__dirname,"../src/main/main.js");
 const requireAt=createRequire(file);
 const processMock=Object.create(process,{on:{value(){}}});
 const api=new Function("require","__dirname","process",fs.readFileSync(file,"utf8")+
-  '\nffmpegPath="ffmpeg";ffprobePath="ffprobe";return {displayChanged,makePreview,snapshotFromVideo,startCapture,receiveChunk,finishCapture,abortCapture,capture,writeSettings,readSettings,library,clearLibrary,mergeMedia,trimMedia,speedMedia,probeMedia,recoverPartFiles,exportHigh,saveScreenshot,listLibrary,registerIpc,installDisplayMediaHandler,setMain:w=>{mainWindow=w},setProbe:p=>{ffprobePath=p}};')
+  '\nffmpegPath="ffmpeg";ffprobePath="ffprobe";return {displayChanged,makePreview,snapshotFromVideo,startCapture,receiveChunk,finishCapture,abortCapture,capture,writeSettings,readSettings,library,clearLibrary,mergeMedia,trimMedia,speedMedia,probeMedia,recoverPartFiles,exportHigh,saveScreenshot,listLibrary,registerIpc,installDisplayMediaHandler,trayMenu,getAppQuitting:()=>appQuitting,setAppQuitting:v=>{appQuitting=v},setMain:w=>{mainWindow=w},setProbe:p=>{ffprobePath=p}};')
   (name=>name==="electron"?electron:name==="./log"?log:requireAt(name),path.dirname(file),processMock);
 function ff(...args){return execFileSync("ffmpeg",["-nostdin","-v","error",...args],{windowsHide:true,timeout:30000})}
 const a=path.join(root,"a.mp4"),b=path.join(root,"b.mp4"),c=path.join(root,"c.webm");
@@ -342,4 +343,12 @@ test("quit waits for the shared finalization promise",async()=>{
  assert.ok(prevented);assert.equal(quit,0);
  assert.ok((await finish).ok);
  await new Promise(resolve=>setTimeout(resolve,350));assert.equal(quit,1);
+});
+test("tray menu builds and its quit item marks the app as quitting",()=>{
+ const menu=api.trayMenu();
+ const quit=menu.items.at(-1);
+ assert.equal(quit.label,"Выйти из программы");
+ api.setAppQuitting(false);
+ quit.click();
+ assert.equal(api.getAppQuitting(),true);
 });

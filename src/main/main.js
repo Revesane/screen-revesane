@@ -492,7 +492,11 @@ function trayMenu() {
     { label: I18N.t("Снимок области"), click: send("hotkey:regionShot") },
     { type: "separator" },
     {
-      click: () => app.quit(),
+      label: I18N.t("Выйти из программы"),
+      click: () => {
+        appQuitting = true;
+        app.quit();
+      },
     },
   ]);
 }

@@ -6,7 +6,7 @@ const root=__dirname,asar=path.resolve(root,"..");
 const main=path.join(asar,'src/main/main.js'),req=createRequire(main);
 const frame={},sender={mainFrame:frame,send(){}};
 const mock={app:{getPath:()=>asar,commandLine:{appendSwitch(){}},requestSingleInstanceLock:()=>true,
- getLocale:()=>"ru",whenReady:()=>new Promise(()=>{}),on(){},getAppPath:()=>asar,getVersion:()=>"0.4.1"},
+ getLocale:()=>"ru",whenReady:()=>new Promise(()=>{}),on(){},getAppPath:()=>asar,getVersion:()=>"0.4.2"},
  ipcMain:{handle(){},on(){}},screen:{getAllDisplays:()=>[]}};
 const fakeLog={info(){},error(){},warn(){},dir:()=>root,file:()=>main};
 const api=new Function("require","__dirname","process",fs.readFileSync(main,"utf8")+
@@ -62,5 +62,5 @@ const boot=new Function(...Object.keys(imports),src+'\nreturn boot;')(...Object.
 boot().then(async()=>{
  await new Promise(r=>setTimeout(r,200));
  const result=[el("brand-ver").textContent,el("sel-source").value,el("fast-save").checked,typeof el("btn-primary").handlers.click];
- console.log(result);require('node:assert/strict').deepEqual(result,["v0.4.1","screen:0:0",true,"function"]);process.exit(0);
+ console.log(result);require('node:assert/strict').deepEqual(result,["v0.4.2","screen:0:0",true,"function"]);process.exit(0);
 }).catch(err=>{console.error(err);process.exit(1)});
