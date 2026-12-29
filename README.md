@@ -2,6 +2,8 @@
 
 Screen Revesane записывает весь экран, отдельное окно или выбранную область. Можно включить микрофон и системный звук вместе или по отдельности. Записи сохраняются на компьютере.
 
+Актуальная версия — **[0.4.2](https://github.com/Revesane/screen-revesane/releases/tag/v0.4.2)**: Windows 10/11 и macOS 10.15+ (Intel и Apple Silicon).
+
 <p align="center">
   <img src="docs/screenshots/capture.png" width="900" alt="Screen Revesane 0.4.2 — выбор источника, микрофона и системного звука">
 </p>
