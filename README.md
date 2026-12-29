@@ -5,7 +5,7 @@ Screen Revesane записывает весь экран, отдельное о�
 Актуальная версия — **[0.4.2](https://github.com/Revesane/screen-revesane/releases/tag/v0.4.2)**: Windows 10/11 и macOS 10.15+ (Intel и Apple Silicon).
 
 <p align="center">
-  <img src="docs/screenshots/capture.png" width="900" alt="Screen Revesane 0.4.2 — выбор источника, микрофона и системного звука">
+  <img src="docs/screenshots/capture.png?v=0.4.2" width="900" alt="Screen Revesane 0.4.2 — выбор источника, микрофона и системного звука">
 </p>
 
 ## Что нового с версии 0.3.5
@@ -24,13 +24,13 @@ Screen Revesane записывает весь экран, отдельное о�
 ### История записи
 
 <p align="center">
-  <img src="docs/screenshots/library.png" width="900" alt="Screen Revesane 0.4.2 — фильтры библиотеки и обрезка видео">
+  <img src="docs/screenshots/library.png?v=0.4.2" width="900" alt="Screen Revesane 0.4.2 — фильтры библиотеки и обрезка видео">
 </p>
 
 ### Настройки → Дополнительно
 
 <p align="center">
-  <img src="docs/screenshots/settings.png" width="900" alt="Screen Revesane 0.4.2 — частота кадров, качество и быстрое сохранение">
+  <img src="docs/screenshots/settings.png?v=0.4.2" width="900" alt="Screen Revesane 0.4.2 — частота кадров, качество и быстрое сохранение">
 </p>
 
 ## Скачать
