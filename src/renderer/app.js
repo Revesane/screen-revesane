@@ -12,6 +12,7 @@ const state = {
   mode: "screen",
   sources: [],
   selected: { screen: null, window: null },
+  selectedDisplay: null,
   region: null,          // {x,y,width,height,displayId,displaySize,scaleFactor}
   recording: false,
   busy: false,
@@ -30,9 +31,15 @@ const state = {
   info: null,
 };
 
+let currentSession=null;
+let previewVisible=true;
 const recorder = new Recorder({
-  // kind: "video" | "audio" — движок WebCodecs пишет звук отдельной дорожкой.
-  onChunk: (buffer, kind) => window.api.sendChunk({ kind: kind || "video", buffer }),
+  onChunk: (buffer, seq) => window.api.sendChunk({sessionId:currentSession,seq,buffer}),
+  onWarning: message => {
+    $("cap-hint").textContent=message;
+    $("cap-hint").classList.add("is-warn");
+    toast(message,"error");
+  },
   onError: (err) => {
     setRecState("error");
     $("status").textContent = I18N.t("Ошибка записи");
@@ -302,7 +309,8 @@ function estimateMbPerMinute() {
   const s = state.settings || {};
   const factor = { low: 0.05, balanced: 0.1, high: 0.35 }[s.quality] ?? 0.1;
   const fps = Number(s.fps) || 30;
-  return (factor * 1920 * 1080 * fps * 60) / 8 / 1e6;
+  const pixels=state.region?state.region.width*state.region.height:window.screen.width*window.screen.height*devicePixelRatio**2;
+  return ((Number(s.bitrateKbps)*1000 || factor*pixels*fps) + (Number(s.audioQuality)||192)*1000) * 60/8/1e6;
 }
 
 /** Перед стартом: хватит ли места на диске. Не мешает записи, только советует. */
@@ -546,11 +554,12 @@ const previewMeters = {
  * Поэтому гасим превью, ждём закрытия сессии и только потом пишем.
  */
 async function releasePreviewMeters() {
+  const wasOpen=!!(previewMeters.mic.stream || previewMeters.system.stream || previewMeters.system.pending);
   const pending = previewMeters.system.pending;
   stopPreviewMic();
   stopPreviewSystem();
   if (pending) await pending.catch(() => {});
-  await sleep(350);
+  if(wasOpen) await sleep(350);
 }
 
 function readAnalyserRms(analyser) {
@@ -586,33 +595,44 @@ function stopPreviewLoop() {
   previewMeters.handle = null;
 }
 
+let micPreviewGeneration=0;
 async function startPreviewMic() {
   stopPreviewMic();
+  const generation=micPreviewGeneration;
+  let stream,ctx;
   try {
     const constraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
     const deviceId = state.settings?.micDeviceId;
     if (deviceId) constraints.deviceId = { exact: deviceId };
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
     // Пока открывался поток, могла начаться запись — тогда он лишний.
-    if (state.recording) {
+    if (generation!==micPreviewGeneration || state.recording || !previewVisible || state.busy || !state.settings?.mic) {
       stream.getTracks().forEach((track) => track.stop());
       return;
     }
-    const ctx = new AudioContext();
+    ctx = new AudioContext();
     // Как и в рекордере: без resume контекст остаётся suspended и анализатор
     // читает тишину, хотя звук идёт.
     if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    if (generation!==micPreviewGeneration || state.busy || state.recording || !previewVisible || !previewScreenVisible()) {
+      stream.getTracks().forEach(t=>t.stop());
+      await ctx.close().catch(()=>{});
+      return;
+    }
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
     ctx.createMediaStreamSource(stream).connect(analyser);
     previewMeters.mic = { stream, ctx, analyser };
     startPreviewLoop();
   } catch (err) {
+    stream?.getTracks().forEach(t=>t.stop());
+    ctx?.close().catch(()=>{});
     uiLog("warn", `индикация микрофона недоступна: ${err.name || err.message}`, "audio");
   }
 }
 
 function stopPreviewMic() {
+  micPreviewGeneration++;
   const mic = previewMeters.mic;
   previewMeters.mic = { stream: null, ctx: null, analyser: null };
   try {
@@ -644,8 +664,10 @@ async function startPreviewSystem() {
     await startPreviewSystemDevice(generation);
     return;
   }
+  let stream,ctx;
   try {
-    await window.api.armLoopback({ displayId: null }).catch(() => {});
+    const armed=await window.api.armLoopback({displayId:null});
+    if (!armed?.ok || generation!==previewMeters.generation || state.busy || state.recording || !previewVisible) return;
     const pending = navigator.mediaDevices.getDisplayMedia({
       // Параметры те же, что у записи: сессия захвата экрана в Chromium одна,
       // и если превью попросит 160×90, запись унаследует этот размер.
@@ -653,13 +675,13 @@ async function startPreviewSystem() {
       audio: true,
     });
     previewMeters.system.pending = pending;
-    const stream = await pending.catch((err) => {
+    stream = await pending.catch((err) => {
       uiLog("warn", `индикация системного звука недоступна: ${err.name || err.message}`, "audio");
       return null;
     });
-    previewMeters.system.pending = null;
+    if (generation===previewMeters.generation) previewMeters.system.pending = null;
     if (!stream) return;
-    if (generation !== previewMeters.generation || state.recording) {
+    if (generation !== previewMeters.generation || state.recording || !previewVisible) {
       stream.getTracks().forEach((track) => track.stop());
       return;
     }
@@ -669,25 +691,33 @@ async function startPreviewSystem() {
       uiLog("warn", "системный звук не отдал аудиодорожку", "audio");
       return;
     }
-    const ctx = new AudioContext();
+    ctx = new AudioContext();
     // Как и в рекордере: без resume контекст остаётся suspended и анализатор
     // читает тишину, хотя звук идёт.
     if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    if (generation!==previewMeters.generation || state.busy || state.recording || !previewVisible || !previewScreenVisible()) {
+      stream.getTracks().forEach(t=>t.stop());
+      await ctx.close().catch(()=>{});
+      return;
+    }
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
     ctx.createMediaStreamSource(new MediaStream([audioTrack])).connect(analyser);
     previewMeters.system = { stream, ctx, analyser, pending: null };
     startPreviewLoop();
   } catch (err) {
-    previewMeters.system.pending = null;
+    stream?.getTracks().forEach(t=>t.stop());
+    ctx?.close().catch(()=>{});
+    if (generation===previewMeters.generation) previewMeters.system.pending = null;
     uiLog("warn", `индикация системного звука недоступна: ${err.name || err.message}`, "audio");
   }
 }
 
 /** Индикация уровня с выбранного входа: обычный getUserMedia, сессию захвата экрана не трогает. */
 async function startPreviewSystemDevice(generation) {
+  let stream,ctx;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         deviceId: { exact: systemSourceId() },
         echoCancellation: false,
@@ -695,18 +725,25 @@ async function startPreviewSystemDevice(generation) {
         autoGainControl: false,
       },
     });
-    if (generation !== previewMeters.generation || state.recording) {
+    if (generation !== previewMeters.generation || state.recording || !previewVisible) {
       stream.getTracks().forEach((track) => track.stop());
       return;
     }
-    const ctx = new AudioContext();
+    ctx = new AudioContext();
     if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    if (generation!==previewMeters.generation || state.busy || state.recording || !previewVisible || !previewScreenVisible()) {
+      stream.getTracks().forEach(t=>t.stop());
+      await ctx.close().catch(()=>{});
+      return;
+    }
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
     ctx.createMediaStreamSource(stream).connect(analyser);
     previewMeters.system = { stream, ctx, analyser, pending: null };
     startPreviewLoop();
   } catch (err) {
+    stream?.getTracks().forEach(t=>t.stop());
+    ctx?.close().catch(()=>{});
     uiLog("warn", `индикация выбранного источника звука недоступна: ${err.name || err.message}`, "audio");
   }
 }
@@ -742,7 +779,7 @@ function previewScreenVisible() {
 /** Привести индикацию в соответствие с переключателями и записью. */
 function syncPreviewMeters() {
   const settings = state.settings || {};
-  if (state.recording || !previewScreenVisible()) {
+  if (!previewVisible || state.busy || state.recording || !previewScreenVisible()) {
     stopPreviewMic();
     stopPreviewSystem();
     return;
@@ -829,22 +866,26 @@ function togglePause() {
 
 // ───────────────────────────────────────────────── источники
 
+function selectScreen(source) {
+  state.selected.screen=source.id;
+  state.selectedDisplay=source.displayId ?? null;
+}
+function selectedSource(source,kind) {
+  return source.kind===kind && source.id===state.selected[kind] &&
+    (kind!=="screen" || String(source.displayId??null)===String(state.selectedDisplay));
+}
 function currentTarget() {
-  const screenMode = state.mode === "region" || state.mode === "audio";
-  if (screenMode) {
-    const screens = state.sources.filter((s) => s.kind === "screen");
-    if (!screens.length) return null;
-    const byRegion =
-      state.mode === "region" && state.region?.displayId
-        ? screens.find((s) => String(s.displayId) === String(state.region.displayId))
-        : null;
-    const source = byRegion || screens.find((s) => s.id === state.selected.screen) || screens[0];
-    return { sourceId: source.id, kind: "screen", name: source.name, displayId: source.displayId };
+  const kind=state.mode==="window" ? "window" : "screen";
+  let source;
+  if (state.mode==="region") {
+    if (state.region?.displayId==null) return null;
+    source=state.sources.find(s=>s.kind==="screen" && String(s.displayId)===String(state.region.displayId));
+  } else {
+    source=state.sources.find(s=>selectedSource(s,kind));
+    // In audio mode the screen is only a carrier for loopback. Its video is never encoded.
+    if (!source && state.mode==="audio") source=state.sources.find(s=>s.kind==="screen");
   }
-  const kind = state.mode;
-  const source = state.sources.find((s) => s.kind === kind && s.id === state.selected[kind]);
-  if (!source) return null;
-  return { sourceId: source.id, kind, name: source.name, displayId: source.displayId };
+  return source ? {sourceId:source.id,kind,name:source.name,displayId:source.displayId} : null;
 }
 
 async function refreshSources() {
@@ -864,7 +905,7 @@ function visibleSources() {
 
 function renderSources() {
   const list = visibleSources();
-  const selKey = state.mode === "audio" ? "screen" : state.mode;
+  const selKey = state.mode === "window" ? "window" : "screen";
   const regionMode = state.mode === "region";
 
   const select = $("sel-source");
@@ -882,10 +923,15 @@ function renderSources() {
       option.textContent = sourceLabel(source);
       select.appendChild(option);
     }
-    if (!state.selected[selKey] || !list.some((s) => s.id === state.selected[selKey])) {
-      state.selected[selKey] = list[0].id;
+    if (!state.selected[selKey]) {
+      if (selKey==="screen") selectScreen(list[0]);
+      else state.selected.window=list[0].id;
     }
-    select.value = state.selected[selKey];
+    if(!list.some(s=>selectedSource(s,selKey))){
+      const option=document.createElement("option");
+      option.value=""; option.textContent=I18N.t("Источник исчез. Выберите заново");
+      option.disabled=true;select.prepend(option);select.value="";
+    }else select.value=state.selected[selKey];
   }
 
   // Для области источник всегда весь экран: список мониторов скрыт,
@@ -905,7 +951,7 @@ function renderSources() {
 
   // Превью источника — настоящий снимок рабочего стола/окна из списка
   // источников (desktopCapturer отдаёт его вместе с именем), не картинка-заглушка.
-  const current = list.find((source) => source.id === select.value) || list[0];
+  const current = list.find((source) => source.id === select.value);
   const previewWrap = $("source-preview-wrap");
   const previewImg = $("source-preview");
   if (previewWrap && previewImg) {
@@ -1254,9 +1300,11 @@ async function handleRegionHotkey() {
 
 /** Выделение области. true — область выбрана, false — отмена или ошибка. */
 async function chooseRegion() {
+  if (state.busy || state.recording) return false;
   state.busy = true;
   state.regionPending = true;
   try {
+    await releasePreviewMeters();
     const picked = await window.api.pickRegion({ intent: state.action === "shot" ? "shot" : "video" });
     if (!picked?.ok) {
       const reason = picked?.reason || "нет ответа";
@@ -1282,6 +1330,7 @@ async function chooseRegion() {
     // Заглушка первых кадров: выделенная область, вырезанная из снимка экрана,
     // который оверлей показывал под рамкой.
     state.regionBackdrop = picked.placeholder || null;
+    state.backdropTime=Date.now();
     // Формат, выбранный в оверлее, применяем до старта записи: от него зависит
     // контейнер, в который сохранится файл.
     if (picked.container && picked.container !== state.settings?.videoContainer) {
@@ -1291,13 +1340,14 @@ async function chooseRegion() {
     const screen = state.sources.find(
       (s) => s.kind === "screen" && String(s.displayId) === String(picked.displayId),
     );
-    if (screen) state.selected.screen = screen.id;
+    if (screen) selectScreen(screen);
     renderSources();
     toast(I18N.t("Область: {0}×{1}", Math.round(state.region.width), Math.round(state.region.height)), "ok");
     return true;
   } finally {
     state.busy = false;
     state.regionPending = false;
+    if (!state.region) syncPreviewMeters();
   }
 }
 
@@ -1557,14 +1607,14 @@ async function beginRecording() {
     return;
   }
 
+  if (state.mode === "region" && !state.region) {
+    await chooseRegion();
+    if (!state.region) return;
+  }
   const target = currentTarget();
   if (!target) {
     toast(I18N.t("Сначала выберите экран или окно"), "error");
     return;
-  }
-  if (state.mode === "region" && !state.region) {
-    await chooseRegion();
-    if (!state.region) return;
   }
   if (state.settings.systemAudio && target.kind === "window") {
     uiLog("info", "окно: системный звук пойдёт отдельной сессией захвата экрана", "audio");
@@ -1585,13 +1635,17 @@ async function beginRecording() {
     if (state.settings.countdown > 0) await runCountdown(state.settings.countdown);
 
     const isAudio = state.mode === "audio";
-    // Движок записи: WebCodecs VP9 (.ivf) или MediaRecorder (.mp4/.webm).
+    if (state.mode!=="region") recorder.dropPrewarm();
+    const selected=currentTarget();
+    if (!selected || selected.sourceId!==target.sourceId || selected.kind!==target.kind ||
+        String(selected.displayId)!==String(target.displayId)) throw Error(I18N.t("Выберите источник заново"));
     const engine = isAudio ? null : await recorder.pickEngine();
     const ext = isAudio ? ".webm" : engine.ext;
     const payloadTarget = { ...target, systemAudio: loopbackWanted() };
 
     const started = await window.api.startCapture({
       target: payloadTarget,
+      region: state.mode==="region"?state.region:null,
       ext,
       audio: isAudio,
       // Захват собственного окна требует снять защиту от захвата на время записи.
@@ -1601,11 +1655,13 @@ async function beginRecording() {
       needPlaceholder: state.mode !== "region",
     });
     if (!started.ok) {
+      recorder.dropPrewarm();
       uiLog("error", `старт записи отклонён: ${describeFailure(started)}`, "capture");
       toast(I18N.t("Не удалось начать запись: {0}", describeFailure(started)), "error");
       return;
     }
-    state.display = started.display;
+    currentSession=started.sessionId;
+    state.display=started.display;
     // Что main реально взял из настроек — нужно самопроверке авто-стопа.
     state.lastStart = {
       autostopMin: started.autostopMin ?? null,
@@ -1615,8 +1671,12 @@ async function beginRecording() {
         !isAudio && state.settings.hideSelf === false && !state.settings.minimizeOnRecord && target.kind === "screen",
     };
 
+    const backdrop=Date.now()-state.backdropTime<30000 ? state.regionBackdrop : null;
+    state.regionBackdrop=null;
+    if (state.mode==="region" && !state.region) throw Error(I18N.t("Выделите область заново"));
     const info = isAudio
       ? await recorder.startAudio({
+          audioKbps: Number(state.settings.audioQuality) || 192,
           target: payloadTarget,
           mic: Boolean(state.settings.mic),
           micDevice: state.settings.micDeviceId || "",
@@ -1641,11 +1701,12 @@ async function beginRecording() {
           // Пока WGC не отдал первый кадр, рисуем снимок области: запись
           // стартует сразу, а не через 5 секунд.
           placeholder:
-            state.mode === "region" ? state.regionBackdrop || started.placeholder : started.placeholder,
+            state.mode === "region" ? backdrop || started.placeholder : started.placeholder,
           // Окну системный звук выдаётся второй сессией захвата «экран + звук»:
           // loopback на Windows привязан к экранному источнику, не к окну.
           loopbackArm: async () => {
-            await window.api.armLoopback({ displayId: started.display?.id ?? null });
+            const arm=await window.api.armLoopback({sessionId:currentSession,displayId:started.display?.id??null});
+            if (!arm?.ok) throw Error(I18N.t("Не удалось открыть системный звук"));
           },
         });
 
@@ -1703,11 +1764,12 @@ async function beginRecording() {
     if (pendingStop) {
       pendingStop = false;
       console.log("beginRecording: отложенный стоп применяю после старта");
-      void endRecording();
+      await endRecording();
     }
   } catch (err) {
     console.error("beginRecording failed:", err && err.stack ? err.stack : err);
-    await window.api.abortCapture().catch(() => {});
+    if(currentSession) await window.api.abortCapture(currentSession).catch(()=>{});
+    currentSession=null;
     await recorder.cancel().catch(() => {});
     void window.api.hideFrame();
     state.recording = false;
@@ -1716,6 +1778,7 @@ async function beginRecording() {
     toast(I18N.t("Запись не началась: {0}", err.message), "error");
   } finally {
     state.busy = false;
+    if(!state.recording) syncPreviewMeters();
   }
 }
 
@@ -1733,7 +1796,7 @@ async function endRecording() {
   let result = null;
   try {
     const recordedMs = recorder.elapsedMs;
-    await recorder.stop();
+    const stopInfo=await recorder.stop();
     // Пока ffmpeg собирает контейнер, панель показывает «Сохраняем…»:
     // на длинной записи перекод занимает секунды.
     $("status").textContent = I18N.t("Сохраняем…");
@@ -1741,7 +1804,8 @@ async function endRecording() {
     // Передаём реальную длительность записи: main стартует отсчёт раньше
     // (до разрешения на захват и инициализации холста), и проверка «файл
     // короче сессии» без этого числа давала ложные срабатывания.
-    result = await window.api.finishCapture({ recordedMs });
+    result = await window.api.finishCapture({recordedMs,sessionId:currentSession,...stopInfo});
+    uiLog("info","saveMs="+result?.saveMs+" lateTicks="+stopInfo.lateTicks+" chunks="+stopInfo.chunks,"capture");
     uiLog(
       result?.ok ? "info" : "error",
       `конец записи: ok=${result?.ok} ${result?.code ?? ""} ${recordedMs} мс ${result?.path ? result.path.split(/[\\/]/).pop() : ""}`,
@@ -1754,16 +1818,20 @@ async function endRecording() {
       setRecState("error");
       $("status").textContent = I18N.t("Не сохранено");
       uiLog("error", `файл не сохранён: ${describeFailure(result)}`, "capture");
-      toast(I18N.t("Файл не сохранён: {0}", describeFailure(result)), "error");
+      toast(I18N.t("Файл не сохранён: {0}", result.error||describeFailure(result)), "error");
+      if(result.partial && result.path) {
+        $("status").textContent=I18N.t("Неполная запись");
+        $("cap-hint").textContent=I18N.t("Частичный файл: {0}",result.path);
+      }
       return result;
     }
     const name = result.path.split(/[\\/]/).pop();
     // Формат в сообщении — из реального расширения файла, а не жёсткий MP4:
     // при записи «только звук» в WAV тост врал.
     const outExt = (String(result.path || "").split(".").pop() || "").toUpperCase();
-    const extra = result.converted ? I18N.t(" (перекодировано в {0})", outExt) : result.note ? ` — ${result.note}` : "";
+    const extra = (result.converted ? I18N.t(" (перекодировано в {0})",outExt) : "") + (result.note ? " · "+result.note : "");
     const codeHint = result.code ? ` [${result.code}]` : "";
-    toast(I18N.t("Сохранено: {0} · {1} · {2}{3}{4}", name, formatSize(result.size), formatClock(recordedMs), extra, codeHint), "ok");
+    toast(I18N.t("Сохранено: {0} · {1} · {2}{3}{4}", name, formatSize(result.size), formatClock(recordedMs), extra, codeHint), result.note ? "error" : "ok");
     result.recordedMs = recordedMs;
     renderLibrary();
     // Совет показываем после тоста о сохранении, когда окно уже вернулось.
@@ -1775,7 +1843,7 @@ async function endRecording() {
   } catch (err) {
     // Если остановка упала, захват в main остаётся «активным» и все следующие
     // старты получают «запись уже идёт» [SR1003]. Обязательно освобождаем.
-    await window.api.abortCapture().catch(() => {});
+    if(currentSession) await window.api.abortCapture(currentSession).catch(()=>{});
     await recorder.cancel().catch(() => {});
     setRecordingUi(false);
     setRecState("error");
@@ -1784,6 +1852,7 @@ async function endRecording() {
     toast(I18N.t("Не удалось сохранить: {0}", err.message), "error");
     return null;
   } finally {
+    currentSession=null;
     state.busy = false;
     if (state.settings.minimizeOnRecord) window.api.restore();
     // Запись закончилась — возвращаем живую индикацию сигнала на карточки.
@@ -1830,11 +1899,12 @@ async function takeScreenshot() {
   try {
     // Своё окно видно в снимке только со снятой защитой от захвата.
     await window.api.selfProtect(false).catch(() => {});
-    await window.api.arm({ ...target, systemAudio: false });
+    if (!(await window.api.arm({ ...target, systemAudio: false }))?.ok) throw Error(I18N.t("Источник занят"));
     const format = state.settings.screenshotFormat === "jpg" ? "image/jpeg" : "image/png";
     const dataUrl = await grabStill(target, format, shotQualityFactor());
     const result = await window.api.screenshot({ dataUrl, format: state.settings.screenshotFormat });
-    if (result?.ok) toast(I18N.t("Скриншот сохранён · {0}", formatSize(result.size)), "ok");
+    if (!result?.ok) throw Error(result?.error || I18N.t("Снимок не сохранён"));
+    toast(I18N.t("Скриншот сохранён · {0}", formatSize(result.size)), "ok");
     renderLibrary();
   } catch (err) {
     toast(I18N.t("Скриншот не получился: {0}", err.message), "error");
@@ -1907,11 +1977,11 @@ async function takeRegionScreenshot() {
     }
     const screens = state.sources.filter((s) => s.kind === "screen");
     const source =
-      screens.find((s) => String(s.displayId) === String(picked.displayId)) || screens[0];
+      screens.find((s) => String(s.displayId) === String(picked.displayId));
     if (!source) throw new Error(I18N.t("нет экрана для снимка"));
 
     await window.api.selfProtect(false).catch(() => {});
-    await window.api.arm({ sourceId: source.id, kind: "screen", displayId: source.displayId, systemAudio: false });
+    if (!(await window.api.arm({ sourceId: source.id, kind: "screen", displayId: source.displayId, systemAudio: false }))?.ok) throw Error(I18N.t("Источник занят"));
     const dataUrl = await grabRegion({
       x: picked.region.x,
       y: picked.region.y,
@@ -2028,6 +2098,12 @@ function openFileMenu(anchor, row) {
     row.kind === "audio"
       ? { label: I18N.t("Открыть в плеере"), icon: ICON.open, run: () => window.api.open(row.path) }
       : { label: I18N.t("Открыть в редакторе"), icon: ICON.edit, run: () => openEditor(row) },
+    ...(row.kind==="video"?[{label:I18N.t("Экспорт копии MP4 High"),icon:ICON.open,run:async()=>{
+      toast(I18N.t("Готовлю отдельную копию…"),"ok");
+      const result=await window.api.exportHigh(row.path);
+      if(result.ok) {toast(I18N.t("Копия MP4 High сохранена"),"ok");await renderLibrary();}
+      else toast(result.error||I18N.t("Ошибка экспорта"),"error");
+    }}]:[]),
     { label: I18N.t("Показать в папке"), icon: ICON.folder, run: () => window.api.reveal(row.path) },
     { label: I18N.t("Открыть файл"), icon: ICON.open, run: () => window.api.open(row.path) },
     { sep: true },
@@ -3317,14 +3393,13 @@ function bindEditor() {
 
 /** Очистка библиотеки: одна кнопка на главной, в истории и в компактном окне. */
 async function clearLibraryUi() {
-  const confirmed = window.confirm(
-    I18N.t("Удалить все записи, снимки и звук из папки библиотеки?\nДействие необратимо."),
-  );
-  if (!confirmed) return;
   const result = await window.api.clearLibrary();
+  if(result?.canceled) return;
+  if(result?.empty) return toast(I18N.t("Нет новых записей для очистки. Старые файлы можно удалить по одному."),"ok");
   if (result?.ok) {
     uiLog("info", `библиотека очищена: ${result.removed} файлов`, "library");
-    toast(I18N.t("Очищено: {0} файлов · {1}", result.removed, formatSize(result.freed)), "ok");
+    const skipped=result.skipped ? " · "+I18N.t("Пропущено файлов: {0}",result.skipped) : "";
+    toast(I18N.t("Очищено: {0} файлов · {1}", result.removed, formatSize(result.freed))+skipped, "ok");
     state.selection.clear();
     await renderLibrary();
     renderRecent(true);
@@ -3642,6 +3717,9 @@ function applySettingsToUi() {
   $("sel-fps").value = String(s.fps);
   $("sel-quality").value = s.quality;
   setSelectValue($("sel-encoder"), s.videoEncoder || "auto");
+  $("fast-save").checked=s.fastSave!==false;
+  $("fast-save-mode").textContent=s.watermarkOn?I18N.t("Водяной знак требует перекодирования"):
+    (s.fastSave!==false || s.videoEncoder==="copy")?I18N.t("Совместимые дорожки сохраняются без повторного сжатия"):I18N.t("Для H.264 будет применён профиль High");
   // Битрейт в настройках — кбит/с, в интерфейсе — Мбит/с. 0 значит «авто».
   const bitrateMbps = Math.max(0, Number(s.bitrateKbps ?? 0) / 1000);
   const bitrateRange = $("rng-bitrate");
@@ -3708,6 +3786,10 @@ function applySettingsToUi() {
 
 async function saveSetting(patch) {
   const next = await window.api.setSettings(patch);
+  if (!next || next.ok===false) {
+    toast(I18N.t("Настройки не сохранены. Выберите папку заново."),"error");
+    return;
+  }
   const hotkeyErrors = next?.hotkeyErrors;
   if (next) delete next.hotkeyErrors;
   state.settings = next;
@@ -3836,8 +3918,13 @@ function bindEvents() {
   });
 
   $("sel-source").addEventListener("change", (event) => {
-    const selKey = state.mode === "audio" ? "screen" : state.mode;
-    state.selected[selKey] = event.target.value;
+    const selKey = state.mode === "window" ? "window" : "screen";
+    if (state.busy || state.recording) return renderSources();
+    const source=state.sources.find(s=>s.kind===selKey && s.id===event.target.value);
+    if (!source) return renderSources();
+    if (selKey==="screen") selectScreen(source);
+    else state.selected.window=source.id;
+    recorder.dropPrewarm();
     renderSources();
   });
   document.querySelectorAll("#library-filters .chip").forEach((chip) => {
@@ -3875,6 +3962,8 @@ function bindEvents() {
   });
   document.querySelectorAll(".preset").forEach((button) => {
     button.addEventListener("click", () => {
+      if (state.busy || state.recording) return;
+      recorder.dropPrewarm();
       const [mode, action] = String(button.dataset.preset).split(":");
       state.mode = mode;
       state.action = action;
@@ -3977,7 +4066,8 @@ function bindEvents() {
   $("sel-resolution").addEventListener("change", (e) => void saveSetting({ resolution: e.target.value }));
   $("sel-fps").addEventListener("change", (e) => void saveSetting({ fps: Number(e.target.value) }));
   $("sel-quality").addEventListener("change", (e) => void saveSetting({ quality: e.target.value }));
-  $("sel-encoder").addEventListener("change", (e) => void saveSetting({ videoEncoder: e.target.value }));
+  $("fast-save").addEventListener("change",e=>void saveSetting({fastSave:e.target.checked,...(!e.target.checked && state.settings.videoEncoder==="copy"?{videoEncoder:"auto"}:{})}));
+  $("sel-encoder").addEventListener("change",e=>void saveSetting({videoEncoder:e.target.value,fastSave:e.target.value==="copy"}));
 
   const bitrateRange = $("rng-bitrate");
   const bitrateNum = $("num-bitrate");
@@ -4301,7 +4391,7 @@ function bindEvents() {
   // Оверлей области открылся: заранее открываем захват, чтобы после
   // подтверждения рамки запись началась сразу, а не через 5 секунд.
   window.api.onRegionDisplay?.((info) => {
-    if (state.recording || !info?.displayId) return;
+    if (state.recording || !state.regionPending || info?.displayId==null) return;
     const screen = state.sources.find(
       (s) => s.kind === "screen" && String(s.displayId) === String(info.displayId),
     );
@@ -4460,7 +4550,7 @@ async function runSelftest() {
     await refreshSources();
     const screen = state.sources.find((s) => s.kind === "screen");
     if (!screen) throw new Error("нет экранов для записи");
-    state.selected.screen = screen.id;
+    selectScreen(screen);
     await saveSetting({
       countdown: 0,
       mic: false,
@@ -4734,7 +4824,7 @@ async function runSelftest() {
 
     // 3.12 Расписание: старт через 3 секунды
     if (state.recording) await endRecording();
-    await window.api.abortCapture().catch(() => {});
+    if(currentSession) await window.api.abortCapture(currentSession).catch(()=>{});
     armSchedule({ delayMin: 0.05, durationMin: 0 });
     const scheduleDeadline = Date.now() + 15000;
     while (!state.recording && Date.now() < scheduleDeadline) await sleep(250);
@@ -4883,7 +4973,7 @@ async function runSelftest() {
 
     // 4. Авто-остановка: запись должна прекратиться сама
     if (state.recording) await endRecording();
-    await window.api.abortCapture().catch(() => {});
+    if(currentSession) await window.api.abortCapture(currentSession).catch(()=>{});
     await saveSetting({ autostopMin: 0.1 });
     const autostopInSettings = (await window.api.getSettings())?.autostopMin;
     state.mode = "screen";
@@ -5308,6 +5398,15 @@ async function boot() {
     void relocalize(lang).catch((err) => console.log(`RELOCALIZE FAILED: ${err?.stack || err}`));
   });
   state.info = await window.api.info();
+  previewVisible=state.info.isVisible!==false;
+  window.api.onSourcesChanged(()=>{
+    recorder.dropPrewarm();
+    state.regionBackdrop=null;
+    if (state.region) {state.region=null;toast(I18N.t("Параметры экрана изменились. Выделите область заново."),"error");}
+    void refreshSources();
+  });
+  window.api.onVisibility(v=>{previewVisible=v;syncPreviewMeters();});
+  window.api.onRecovered(n=>{toast(I18N.t("Восстановлено записей: {0}",n),"ok");void renderLibrary();});
   state.action = state.settings.captureAction === "shot" ? "shot" : "video";
   if (state.action === "shot" && state.mode === "audio") state.mode = "screen";
   applySettingsToUi();

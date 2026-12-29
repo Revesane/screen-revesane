@@ -2,7 +2,7 @@
 
 const {
   app, BrowserWindow, Menu, Tray, ClipboardItem, clipboard, crashReporter, desktopCapturer, dialog, globalShortcut,
-  ipcMain, nativeImage, net, screen, session, shell,
+  ipcMain: nativeIpc, nativeImage, net, screen, session, shell,
 } = require("electron");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
@@ -14,6 +14,9 @@ const watermark = require("./watermark");
 const ffmpegFetch = require("./ffmpeg-fetch");
 const updater = require("./updater");
 const I18N = require("../i18n/i18n.js");
+const { Library, Sink, atomicJson, publish, tempName, inLibrary, isMedia, key, identity } = require("./storage");
+const media = require("./media");
+const { createHash } = require("node:crypto");
 
 // Кадры и таймеры не должны замирать, когда окно свёрнуто или спрятано:
 // запись идёт в setInterval-цикле renderer-а.
@@ -54,6 +57,17 @@ const ROOT = path.join(__dirname, "..", "..");
 const APP_ICON = path.join(ROOT, "src", "assets", "icon.png");
 const OUTPUT_DIR = path.join(app.getPath("videos"), "Screen Revesane");
 const SETTINGS_PATH = path.join(app.getPath("userData"), "settings.json");
+const library = new Library(app.getPath("userData"),log);
+const roots = () => [...new Set([outputDir(),shotsDir()])];
+const editorJobs=new Set();
+function trackJob(job) {
+  editorJobs.add(job);
+  job.then(()=>editorJobs.delete(job),()=>editorJobs.delete(job));
+  return job;
+}
+let quittingAfterSave=false, settingsCache=null, settingsTask=Promise.resolve();
+let recovery=null, clearing=false;
+function busy() { return capture.phase!=="idle" || !!recovery || clearing; }
 /** Куда складывается автоматически скачанный ffmpeg, если своего нет в PATH. */
 const TOOLS_DIR = path.join(app.getPath("userData"), "tools");
 /** Loopback-звук экрана умеет отдавать только Windows: на macOS системный
@@ -93,6 +107,7 @@ const DEFAULT_SETTINGS = {
   // Финальный энкодер H.264: auto (NVENC/QSV, иначе x264), x264, nvenc, qsv
   // или copy (не перекодировать). Профиль всегда High.
   videoEncoder: "auto",
+  fastSave: true,
   // JPEG-качество снимков, 50–100. PNG всегда пишется без потерь.
   shotQuality: 100,
   mic: false,
@@ -187,46 +202,36 @@ let ffprobePath = null;
 
 /** Текущая запись: цель захвата и открытый файловый поток. */
 const capture = {
-  active: false,
-  target: null,       // {sourceId, kind, displayId, displaySize}
-  filePath: null,
-  partPath: null,      // куда пишем на самом деле (<имя>.part.<ext>)
-  ext: ".webm",
-  stream: null,
-  // Отдельная аудио-дорожка движка WebCodecs (Opus/WebM рядом с видео IVF).
-  audioPath: null,
-  audioPartPath: null,
-  audioStream: null,
-  startedAt: 0,
-  audio: false,
-  selfVisible: false,
-  autostopMin: 0,     // из настроек на момент старта
-  autostopArmedAt: 0, // когда реально взведён таймер (по первому чанку)
-  autostopTimer: null,
-  audioTarget: null,  // следующая заявка getDisplayMedia — только системный звук с экрана
-  prewarmTarget: null, // следующая заявка getDisplayMedia — прогрев захвата под область
+  phase:"idle", active:false, target:null, audioTarget:null, prewarmTarget:null,
+  session:null, sink:null, finalizing:null, settings:null, startedAt:0, autostopTimer:null,
+  cursorTimer:null, diskTimer:null, autostopMin:0, autostopArmedAt:0, issue:null,
 };
-
 // ─────────────────────────────────────────────────────────── настройки
 
 function readSettings() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(SETTINGS_PATH, "utf8"));
-    const merged = { ...DEFAULT_SETTINGS, ...raw };
-    // Клавиши сливаем по действиям: иначе новый набор действий (или новая
-    // раскладка по умолчанию) не появится у тех, у кого уже есть settings.json.
-    merged.hotkeys = { ...DEFAULT_SETTINGS.hotkeys, ...(raw.hotkeys || {}) };
-    return merged;
-  } catch {
-    return { ...DEFAULT_SETTINGS, hotkeys: { ...DEFAULT_SETTINGS.hotkeys } };
+  if (!settingsCache) {
+    let raw={};
+    try {raw=JSON.parse(fs.readFileSync(SETTINGS_PATH,"utf8"));} catch {}
+    settingsCache={ ...DEFAULT_SETTINGS,...raw,hotkeys:{...DEFAULT_SETTINGS.hotkeys,...raw.hotkeys} };
   }
+  return {...settingsCache,hotkeys:{...settingsCache.hotkeys}};
 }
-
-async function writeSettings(patch) {
-  const next = { ...readSettings(), ...patch };
-  await fsp.mkdir(path.dirname(SETTINGS_PATH), { recursive: true });
-  await fsp.writeFile(SETTINGS_PATH, JSON.stringify(next, null, 2), "utf8");
-  return next;
+let writingSettings=0;
+function writeSettings(patch) {
+  writingSettings++;
+  const task=settingsTask.then(async()=>{
+    const next=readSettings();
+    for (const [k,v] of Object.entries(patch||{})) {
+      if (!Object.hasOwn(DEFAULT_SETTINGS,k)) continue;
+      if (k==="hotkeys" && v && typeof v==="object") next.hotkeys={...next.hotkeys,...v};
+      else if (typeof v===typeof DEFAULT_SETTINGS[k] && (!Array.isArray(DEFAULT_SETTINGS[k]) || Array.isArray(v))) next[k]=v;
+    }
+    await atomicJson(SETTINGS_PATH,next);
+    settingsCache=next;
+    return readSettings();
+  });
+  settingsTask=task.catch(err=>log.error("settings",err.message)).finally(()=>{writingSettings--;});
+  return task;
 }
 
 /** Язык интерфейса: явный выбор пользователя, иначе язык системы. */
@@ -370,7 +375,7 @@ async function checkForUpdates(manual = false) {
       log.warn("update", `проверка обновлений не удалась: ${result.error}`);
       return { ...result, canInstall: false };
     }
-    const info = { ...result, canInstall: canInstallUpdate() && Boolean(result.asset) };
+    const info = { ...result, canInstall: canInstallUpdate() && Boolean(result.asset?.sha256) };
     if (result.available) {
       log.info("update", `доступна версия ${result.version} (сейчас ${result.current})`);
       update.info = info;
@@ -487,11 +492,7 @@ function trayMenu() {
     { label: I18N.t("Снимок области"), click: send("hotkey:regionShot") },
     { type: "separator" },
     {
-      label: I18N.t("Выйти из программы"),
-      click: () => {
-        appQuitting = true;
-        app.quit();
-      },
+      click: () => app.quit(),
     },
   ]);
 }
@@ -677,6 +678,11 @@ function createMainWindow() {
   mainWindow.loadFile(path.join(ROOT, "src", "renderer", "index.html"), {
     query: { lang: resolveLang(readSettings().language), theme: String(readSettings().theme || "teal") },
   });
+  mainWindow.on("hide",()=>mainWindow?.webContents.send("window:visible",false));
+  mainWindow.on("show",()=>mainWindow?.webContents.send("window:visible",true));
+  mainWindow.webContents.on("render-process-gone",()=>{
+    if(capture.active) void abortCapture(capture.session.id);
+  });
   mainWindow.once("ready-to-show", () => {
     if (START_HIDDEN && tray) {
       if (process.platform === "darwin") app.dock?.hide();
@@ -687,7 +693,11 @@ function createMainWindow() {
   });
   // Крестик прячет в трей, а не закрывает: горячие клавиши и запись живут дальше.
   mainWindow.on("close", (event) => {
-    if (appQuitting || !tray || readSettings().closeToTray === false) return;
+    if (appQuitting) return;
+    if (!tray || readSettings().closeToTray===false) {
+      if (busy() || editorJobs.size) {event.preventDefault();app.quit();}
+      return;
+    }
     event.preventDefault();
     hideToTray();
   });
@@ -818,21 +828,29 @@ async function showSources() {
       id: s.id,
       kind: s.id.startsWith("screen:") ? "screen" : "window",
       name: s.name,
-      displayId: s.display_id || null,
+      displayId: s.display_id === "" ? null : s.display_id ?? null,
       thumbnail: s.thumbnail?.isEmpty() ? null : s.thumbnail.toDataURL(),
       appIcon: s.appIcon && !s.appIcon.isEmpty() ? s.appIcon.toDataURL() : null,
     }));
 }
 
+let armEpoch=0;
 function installDisplayMediaHandler() {
   const ses = session.defaultSession;
   ses.setDisplayMediaRequestHandler(
     (_request, callback) => {
-      const audioOnly = capture.audioTarget;
+      if (!mainWindow || mainWindow.isDestroyed() || !_request.frame || _request.frame!==mainWindow.webContents.mainFrame) return callback({});
+      if (capture.session?.displayChanged) return callback({});
+      const epoch=armEpoch;
+      const sessionId = capture.session?.id;
+      const arm = capture.audioTarget;
+      const validArm = arm && arm.sessionId === sessionId && (!capture.active || capture.target?.kind==="window");
+      const audioOnly = validArm && _request.audioRequested && Date.now()-arm.at<15000 ? arm : null;
+      capture.audioTarget=null;
       // Прогрев: захват открывается заранее, пока человек выделяет область,
       // чтобы запись стартовала сразу после подтверждения.
-      const prewarm = capture.prewarmTarget;
-      if (prewarm) capture.prewarmTarget = null;
+      const prewarm = capture.active ? null : capture.prewarmTarget;
+      capture.prewarmTarget = null;
       const target = prewarm || capture.target;
       if (!target && !audioOnly) {
         callback({});
@@ -841,17 +859,19 @@ function installDisplayMediaHandler() {
       desktopCapturer
         .getSources({ types: ["screen", "window"] })
         .then((sources) => {
+          if (!mainWindow || mainWindow.isDestroyed() || _request.frame!==mainWindow.webContents.mainFrame ||
+              capture.session?.displayChanged || sessionId!==capture.session?.id || (!prewarm && !audioOnly && target!==capture.target) ||
+              ((prewarm || audioOnly) && epoch!==armEpoch)) return callback({});
           // Вторая заявка «только звук»: видео берём с экрана (WGC требует
           // источник, иначе loopback не выдаётся), но в запись оно не пойдёт.
           if (audioOnly) {
-            capture.audioTarget = null;
             const screens = sources.filter((s) => String(s.id).startsWith("screen:"));
-            const byDisplay = audioOnly.displayId
+            const byDisplay = audioOnly.displayId!=null
               ? screens.find((s) => String(s.display_id) === String(audioOnly.displayId))
               : null;
-            const source = byDisplay ?? screens[0] ?? sources[0];
+            const source = audioOnly.displayId!=null ? byDisplay : screens[0];
             // Loopback есть только на Windows; на macOS системный звук —
-            // через виртуальное устройство (BlackHole), выбранное источником.
+          if (!source) return callback({});
             const wanted = LOOPBACK_SUPPORTED
               ? { video: source, audio: "loopback" }
               : { video: source };
@@ -863,8 +883,11 @@ function installDisplayMediaHandler() {
             return;
           }
 
-          const source =
-            sources.find((s) => s.id === target.sourceId) ?? sources[0];
+        const source=media.selectSource(target,sources);
+        if(!source) {
+          log.warn("capture","Выбранный источник больше недоступен");
+          return callback({});
+        }
           const wanted = { video: source };
           // Системный (loopback) звук доступен только для экрана и только
           // на Windows; на macOS — виртуальное устройство источником звука.
@@ -983,7 +1006,9 @@ async function captureRegionComposite() {
   const source = regionSnapSource;
   if (!source || !regionWindow) return { ok: false, reason: "no-overlay" };
   try {
-    const display = screen.getDisplayMatching(source.bounds);
+    const display=screen.getAllDisplays().find(d=>String(d.id)===String(source.displayId));
+    if (!display || ["x","y","width","height"].some(k=>source.bounds[k]!==display.bounds[k]))
+      return {ok:false,reason:"display-changed"};
     const sources = await desktopCapturer.getSources({
       types: ["screen"],
       thumbnailSize: {
@@ -991,7 +1016,7 @@ async function captureRegionComposite() {
         height: Math.round(source.bounds.height * display.scaleFactor),
       },
     });
-    const own = sources.find((s) => String(s.display_id) === String(display.id)) ?? sources[0];
+    const own = sources.find((s) => String(s.display_id) === String(display.id));
     const shot = own?.thumbnail;
     if (!shot || shot.isEmpty()) return { ok: false, reason: "empty" };
     source.composite = shot;
@@ -1145,13 +1170,13 @@ async function pickRegion(intent = "video", opts = {}) {
       })
       .then((sources) => {
         const own =
-          sources.find((s) => String(s.display_id) === String(display.id)) ?? sources[0];
+          sources.find((s) => String(s.display_id) === String(display.id));
         const shot = own?.thumbnail;
         if (!shot || shot.isEmpty()) return null;
         // Держим и nativeImage: из него вырежем заглушку ровно по области,
         // чтобы первые кадры записи совпадали с тем, что человек выделил.
         backdropImage = shot;
-        regionSnapSource = { intent, bounds, image: shot };
+        regionSnapSource = { intent, bounds, displayId:display.id, image: shot };
         return shot.toDataURL();
       })
       .catch(() => null);
@@ -1476,188 +1501,12 @@ async function chooseH264Encoder(settings) {
   return pick("x264");
 }
 
-async function convertToMp4(webmPath) {
-  const settings = readSettings();
-  const chosen = await chooseH264Encoder(settings);
-  // Из WebM нельзя скопировать H.264: даже при «без перекода» нужен x264.
-  const videoArgs = chosen.key === "copy" ? H264_ENCODERS.x264.args : chosen.args;
-  const capKbps = Math.round(Number(settings.bitrateKbps) || 0);
-  const cap = capKbps > 0
-    ? ["-maxrate", `${capKbps}k`, "-bufsize", `${capKbps * 2}k`]
-    : [];
-  return new Promise((resolve, reject) => {
-    const mp4Path = webmPath.replace(/\.webm$/i, ".mp4");
-    const args = [
-      "-hide_banner", "-loglevel", "error", "-y",
-      "-i", webmPath,
-      ...videoArgs,
-      ...cap,
-      "-c:a", "aac", "-b:a", "160k",
-      "-movflags", "+faststart",
-      mp4Path,
-    ];
-    const child = spawn(ffmpegBin(), args, { windowsHide: true });
-    let stderr = "";
-    child.stderr.on("data", (d) => {
-      stderr += String(d);
-      if (stderr.length > 8000) stderr = stderr.slice(-8000);
-    });
-    child.on("error", (err) => reject(err));
-    child.on("close", (code) => {
-      if (code === 0) resolve(mp4Path);
-      else reject(new Error(stderr.trim() || `ffmpeg exited ${code}`));
-    });
-  });
-}
-
-/** Общие параметры звука из настроек: битрейт, частота, каналы. */
 function audioTailArgs(settings) {
   const out = ["-c:a", "aac", "-b:a", `${Number(settings.audioQuality) || 192}k`];
   if (Number(settings.sampleRate)) out.push("-ar", String(settings.sampleRate));
   if (Number(settings.channels)) out.push("-ac", String(settings.channels));
   return out;
 }
-
-/**
- * Финализация записи движка WebCodecs: VP9/IVF + звук Opus/WebM → выбранный
- * формат. Промежуточный VP9 пишется с низким QP (почти без потерь), поэтому
- * перекод в H.264/HEVC не теряет резкость текста. WebM без водяного знака
- * собирается copy-ремуксом — ноль потерь и мгновенно.
- */
-async function finalizeIvfCapture({ videoPath, audioPath, settings, target, wmPlan }) {
-  if (!ffmpegPath) {
-    return {
-      ok: false,
-      path: videoPath,
-      converted: false,
-      note: I18N.t("ffmpeg нет — оставлен {0}", path.extname(videoPath)),
-    };
-  }
-  const wm = target === "gif" ? null : wmPlan;
-  if (target !== "gif" && !CONTAINER_ARGS[target]) {
-    return { ok: true, path: videoPath, converted: false, note: I18N.t("контейнер {0} не поддержан", target) };
-  }
-  const ext = CONTAINER_EXT[target] ?? `.${target}`;
-  let outPath = videoPath.replace(/\.[^.]+$/, "") + ext;
-  const replaceInPlace = outPath.toLowerCase() === videoPath.toLowerCase();
-  if (replaceInPlace) outPath = videoPath.replace(/\.[^.]+$/, "") + `_conv${ext}`;
-
-  const hasAudio = Boolean(audioPath);
-  const bitrate = `${Number(settings.audioQuality) || 192}k`;
-
-  // Входы: видео первым (индексы фильтров водяного знака считаются от него),
-  // картинка знака — второй, звук — последним.
-  const args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "ivf", "-i", videoPath];
-  const audioIndex = 1 + (wm?.mode === "image" ? 1 : 0);
-  if (wm?.mode === "image") args.push(...wm.extraInputs);
-  if (hasAudio) args.push("-i", audioPath);
-
-  if (target === "gif") {
-    // GIF собирается палитровым фильтром, звук и водяной знак не нужны.
-    args.push("-map", "0:v:0", "-an");
-    args.push("-vf", "fps=15,scale=iw:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse");
-    args.push("-loop", "0");
-  } else if (wm?.mode === "image") {
-    // Знак впечатывается filter_complex'ом: [vout] → кодек, звук со своего входа.
-    if (wm.filterComplex) args.push("-filter_complex", wm.filterComplex);
-    args.push("-map", "[vout]");
-    if (hasAudio) args.push("-map", `${audioIndex}:a:0`);
-    args.push(...(await ivfVideoCodecArgs(settings, target)));
-    if (hasAudio) args.push(...ivfAudioCodecArgs(settings, target));
-    else args.push("-an");
-  } else {
-    args.push("-map", "0:v:0");
-    if (hasAudio) args.push("-map", `${audioIndex}:a:0`);
-    const canCopy = target === "webm" && !wm;
-    if (canCopy) {
-      // VP9+Opus — родные кодеки WebM: copy без перекода, ноль потерь.
-      args.push("-c:v", "copy");
-      if (hasAudio) args.push("-c:a", "copy");
-      else args.push("-an");
-    } else {
-      args.push(...(await ivfVideoCodecArgs(settings, target)));
-      if (hasAudio) args.push(...ivfAudioCodecArgs(settings, target));
-      else args.push("-an");
-      const fps = Number(settings.fps) || 30;
-      const keySec = Number(settings.keyframeSec) || 1;
-      args.push("-g", String(Math.max(1, Math.round(fps * keySec))));
-      if (wm?.mode === "text") args.push("-vf", wm.videoFilter);
-    }
-    if (["mp4", "mov", "f4v"].includes(target)) args.push("-movflags", "+faststart");
-    if (target === "wmv") args.push("-f", "asf");
-    if (target === "ts") args.push("-f", "mpegts");
-    if (target === "f4v") args.push("-f", "mp4");
-  }
-  args.push(outPath);
-
-  return new Promise((resolve) => {
-    const child = spawn(ffmpegBin(), args, { windowsHide: true });
-    let stderr = "";
-    child.stderr.on("data", (d) => {
-      stderr += String(d);
-      if (stderr.length > 6000) stderr = stderr.slice(-6000);
-    });
-    child.on("error", (err) =>
-      resolve({ ok: false, path: videoPath, converted: false, note: `ffmpeg: ${err.message}` }),
-    );
-    child.on("close", async (code) => {
-      await watermark.cleanup(wmPlan);
-      if (code !== 0) {
-        if (replaceInPlace) await fsp.unlink(outPath).catch(() => {});
-        log.error("ffmpeg", `сборка ${ext.toUpperCase()} из IVF не удалась: ${String(stderr).trim().slice(0, 300)}`);
-        return resolve({
-          ok: false,
-          path: videoPath,
-          converted: false,
-          note: I18N.t("перекод в {0} не удался", ext.toUpperCase()),
-        });
-      }
-      if (replaceInPlace) {
-        try {
-          await fsp.unlink(videoPath);
-          await fsp.rename(outPath, videoPath);
-          outPath = videoPath;
-        } catch (err) {
-          return resolve({ ok: false, path: videoPath, converted: false, note: I18N.t("не удалось заменить файл: {0}", err.message) });
-        }
-      }
-      resolve({ ok: true, path: outPath, converted: true, note: null });
-    });
-  });
-}
-
-/** Видеокодек для финализации IVF: матрица контейнера или copy для WebM. */
-async function ivfVideoCodecArgs(settings, target) {
-  const resolved = CONTAINER_CODECS[target] ? resolveCodecs(target, settings) : null;
-  if (!resolved) return CONTAINER_ARGS[target] ?? [];
-  const capKbps = Math.round(Number(settings.bitrateKbps) || 0);
-  if (resolved.videoKey === "h264") {
-    const chosen = await chooseH264Encoder(settings);
-    const out = [...(chosen.key === "copy" ? H264_ENCODERS.x264.args : chosen.args)];
-    // Пользовательский битрейт — верхняя граница и для финального файла.
-    if (capKbps > 0 && chosen.key !== "copy") {
-      out.push("-maxrate", `${capKbps}k`, "-bufsize", `${capKbps * 2}k`);
-    }
-    return out;
-  }
-  const out = [...VIDEO_CODECS[resolved.videoKey].args];
-  if (capKbps > 0 && resolved.videoKey === "hevc") {
-    out.push("-maxrate", `${capKbps}k`, "-bufsize", `${capKbps * 2}k`);
-  }
-  return out;
-}
-
-/** Аудиокодек для финализации IVF. */
-function ivfAudioCodecArgs(settings, target) {
-  const resolved = CONTAINER_CODECS[target] ? resolveCodecs(target, settings) : null;
-  const audioKey = resolved?.audioKey ?? "aac";
-  const out = [...AUDIO_CODECS[audioKey].args(`${Number(settings.audioQuality) || 192}k`)];
-  if (Number(settings.sampleRate)) out.push("-ar", String(settings.sampleRate));
-  if (Number(settings.channels)) out.push("-ac", String(settings.channels));
-  return out;
-}
-
-/** Подбирает кодек под контейнер и говорит, если пришлось заменить выбор. */
 function resolveCodecs(target, settings) {
   const allowed = CONTAINER_CODECS[target];
   if (!allowed) return null;
@@ -1695,151 +1544,55 @@ function containerForCodec(codec) {
   }[codec] ?? "mp4";
 }
 
-/** Перекод/ремукс в выбранный контейнер (auto → без перекода). */
-async function convertContainer(sourcePath, container, options = {}) {
-  const raw = String(container || "auto").toLowerCase();
-  if (!raw || raw === "auto") return Promise.resolve({ path: sourcePath, converted: false });
-  const target = raw === "mpegts" ? "ts" : raw;
-  const ext = CONTAINER_EXT[target] ?? `.${target}`;
-  const force = Boolean(options.force);
-  if (!force && sourcePath.toLowerCase().endsWith(ext)) {
-    return Promise.resolve({ path: sourcePath, converted: false });
-  }
-  if (!ffmpegPath) {
-    return Promise.resolve({ path: sourcePath, converted: false, note: I18N.t("ffmpeg нет — оставлен {0}", path.extname(sourcePath)) });
-  }
-
-  let outPath = sourcePath.replace(/\.[^.]+$/, "") + ext;
-  // Если форсим перекод при совпадающем контейнере, нельзя писать поверх входного файла.
-  const replaceInPlace = outPath.toLowerCase() === sourcePath.toLowerCase();
-  if (replaceInPlace) outPath = sourcePath.replace(/\.[^.]+$/, "") + `_conv${ext}`;
-
-  const base = ["-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath];
-  if (target !== "gif" && !CONTAINER_ARGS[target]) {
-    return Promise.resolve({ path: sourcePath, converted: false, note: I18N.t("контейнер {0} не поддержан", raw) });
-  }
-
-  const settings = readSettings();
-  const extra = [];
-  const resolved = CONTAINER_CODECS[target] ? resolveCodecs(target, settings) : null;
-  let encoderNote = null;
-
-  if (resolved) {
-    const bitrate = `${Number(settings.audioQuality) || 192}k`;
-    // Если источник уже H.264 High (аппаратный энкодер Chromium), перекод
-    // только портит картинку дополнительным поколением сжатия: пересобираем
-    // контейнер без перекода видео. Звук копируем, когда совпадает кодек.
-    // С водяным знаком копирование невозможно — знак впечатывается в кадр.
-    const probe = options.watermark ? null : await probeMedia(sourcePath);
-    const sourceIsHighH264 =
-      /^(h264|avc1)$/i.test(String(probe?.codec || "")) && /high/i.test(String(probe?.profile || ""));
-    const canCopyAudio =
-      resolved.audioKey === "aac" && /^(aac|mp4a)/i.test(String(probe?.audioCodec || ""));
-    if (resolved.videoKey === "h264" && sourceIsHighH264) {
-      extra.push("-c:v", "copy");
-      if (canCopyAudio) {
-        // Частота/каналы при копировании дорожки не перепрошиваются.
-        extra.push("-c:a", "copy");
-      } else {
-        extra.push(...AUDIO_CODECS[resolved.audioKey].args(bitrate));
-        if (Number(settings.sampleRate)) extra.push("-ar", String(settings.sampleRate));
-        if (Number(settings.channels)) extra.push("-ac", String(settings.channels));
-      }
-      log.info("ffmpeg", "исходник уже H.264 High — пересборка контейнера без перекода");
-    } else {
-      if (resolved.videoKey === "h264") {
-        const chosen = await chooseH264Encoder(settings);
-        extra.push(...(chosen.key === "copy" ? H264_ENCODERS.x264.args : chosen.args));
-        encoderNote = chosen.note;
-      } else {
-        extra.push(...VIDEO_CODECS[resolved.videoKey].args);
-      }
-      // Пользовательский битрейт — верхняя граница и для финального файла:
-      // без неё CRF/CQ перекодировал бы запись с произвольным размером.
-      // Работает для H.264 и HEVC; для остальных кодеков значение не трогаем.
-      const capKbps = Math.round(Number(settings.bitrateKbps) || 0);
-      if (capKbps > 0 && (resolved.videoKey === "h264" || resolved.videoKey === "hevc")) {
-        extra.push("-maxrate", `${capKbps}k`, "-bufsize", `${capKbps * 2}k`);
-      }
-      extra.push(...AUDIO_CODECS[resolved.audioKey].args(bitrate));
-      if (Number(settings.sampleRate)) extra.push("-ar", String(settings.sampleRate));
-      if (Number(settings.channels)) extra.push("-ac", String(settings.channels));
-      const fps = Number(settings.fps) || 30;
-      const keySec = Number(settings.keyframeSec) || 1;
-      extra.push("-g", String(Math.max(1, Math.round(fps * keySec))));
+async function convertContainer(sourcePath, target, {settings,probe,wmPlan=null,forceHigh=false}={}) {
+  const ext=CONTAINER_EXT[target];
+  if(!Object.hasOwn(CONTAINER_EXT,target)) throw Error("Неверный контейнер");
+  const cfg=resolveCodecs(target,settings);
+  const requested=cfg||{videoKey:"gif",audioKey:null};
+  const plan=media.planVideo({container:target,ext:probe?.format?.includes("webm")?".webm":probe?.format?.includes("mp4")?".mp4":path.extname(sourcePath),settings,probe,watermark:wmPlan,...requested});
+  if(plan.direct && !forceHigh) return {path:sourcePath,converted:false,note:cfg.note};
+  if(!ffmpegPath) throw Error("Для экспорта нужен FFmpeg");
+  const out=tempName(path.join(path.dirname(sourcePath),"out"+ext));
+  const args=["-i",sourcePath];
+  let note=cfg?.note||null;
+  if(target==="gif") {
+    args.push("-an","-vf","fps=15,scale=iw:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse","-loop","0");
+    if(wmPlan) note=I18N.t("GIF сохранён без водяного знака");
+  } else {
+    if(wmPlan?.mode==="image") args.push(...wmPlan.extraInputs,"-filter_complex",wmPlan.filterComplex,...wmPlan.maps);
+    if(wmPlan?.mode==="text") args.push("-vf",wmPlan.videoFilter);
+    if(plan.copyVideo && !forceHigh) args.push("-c:v","copy");
+    else {
+      if(cfg.videoKey==="h264") {
+        const enc=await chooseH264Encoder(settings);
+        args.push(...(enc.key==="copy"?H264_ENCODERS.x264.args:enc.args));
+        note=enc.note||note;
+      } else args.push(...VIDEO_CODECS[cfg.videoKey].args);
+      const cap=Math.round(Number(settings.bitrateKbps)||0);
+      if(cap>0 && ["h264","hevc"].includes(cfg.videoKey)) args.push("-maxrate",cap+"k","-bufsize",(2*cap)+"k");
+      args.push("-g",String(Math.max(1,Math.round((settings.fps||30)*(settings.keyframeSec||1)))));
     }
+    if(plan.copyAudio) args.push("-c:a","copy");
+    else {
+      args.push(...AUDIO_CODECS[cfg.audioKey].args((Number(settings.audioQuality)||192)+"k"));
+      if(Number(settings.channels)) args.push("-ac",String(settings.channels));
+      if(Number(settings.sampleRate)) args.push("-ar",String(settings.sampleRate));
+    }
+    if(["mp4","mov","f4v"].includes(target)) args.push("-movflags","+faststart");
+    if(target==="f4v") args.push("-f","mp4");
+    if(target==="ts") args.push("-f","mpegts");
+    if(target==="wmv") args.push("-f","asf");
   }
-
-  const muxerArgs = { wmv: ["-f", "asf"], ts: ["-f", "mpegts"], f4v: ["-f", "mp4"] }[target] ?? [];
-  const faststart = ["mp4", "mov", "f4v"].includes(target) ? ["-movflags", "+faststart"] : [];
-
-  // Водяной знак: текст идёт одним -vf, картинка требует второго входа и
-  // filter_complex. На GIF не накладываем — там своя палитра и цикл.
-  const wmPlan = options.watermark && target !== "gif" ? options.watermark : null;
-  const wmExtraInputs = wmPlan?.mode === "image" ? wmPlan.extraInputs : [];
-  const wmMaps = wmPlan?.mode === "image" ? wmPlan.maps : [];
-  const wmVf = wmPlan?.mode === "text" ? ["-vf", wmPlan.videoFilter] : [];
-  const wmComplex = wmPlan?.mode === "image" ? ["-filter_complex", wmPlan.filterComplex] : [];
-  const codecArgs = resolved ? extra : CONTAINER_ARGS[target] ?? [];
-
-  const args =
-    target === "gif"
-      ? [...base, "-vf", "fps=15,scale=iw:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse", "-loop", "0", outPath]
-      : [
-          ...base,
-          ...wmExtraInputs,
-          ...muxerArgs,
-          ...codecArgs,
-          ...wmComplex,
-          ...wmMaps,
-          ...wmVf,
-          ...faststart,
-          outPath,
-        ];
-
-  return new Promise((resolve) => {
-    const child = spawn(ffmpegBin(), args, { windowsHide: true });
-    let stderr = "";
-    child.stderr.on("data", (d) => {
-      stderr += String(d);
-      if (stderr.length > 6000) stderr = stderr.slice(-6000);
-    });
-    child.on("error", (err) => resolve({ path: sourcePath, converted: false, note: `ffmpeg: ${err.message}` }));
-    child.on("close", async (code) => {
-      await watermark.cleanup(wmPlan);
-      if (code !== 0) {
-        if (replaceInPlace) await fsp.unlink(outPath).catch(() => {});
-        log.error("ffmpeg", `перекод в ${raw.toUpperCase()} не удался: ${String(stderr).trim().slice(0, 300)}`);
-        return resolve({
-          path: sourcePath,
-          converted: false,
-          note: encoderNote
-            ? I18N.t("{0} · перекод в {1} не удался", encoderNote, raw.toUpperCase())
-            : I18N.t("перекод в {0} не удался", raw.toUpperCase()),
-        });
-      }
-      if (replaceInPlace) {
-        try {
-          await fsp.unlink(sourcePath);
-          await fsp.rename(outPath, sourcePath);
-          outPath = sourcePath;
-        } catch (err) {
-          return resolve({ path: sourcePath, converted: false, note: I18N.t("не удалось заменить файл: {0}", err.message) });
-        }
-      }
-      resolve({ path: outPath, converted: true, note: encoderNote });
-    });
-  });
+  const r=await runFfmpeg([...args,out]);
+  if(!r.ok){await fsp.unlink(out).catch(()=>{});throw Error(r.error||"FFmpeg");}
+  return {path:out,converted:true,note};
 }
-
-/** Аудио-дорожка → MP3/M4A/WMA/AAC/OPUS/FLAC/WAV. */
-async function convertAudio(sourcePath, format) {
+async function convertAudio(sourcePath, format, settings) {
   const key = String(format || "mp3").toLowerCase();
-  const spec = AUDIO_ARGS[key];
+  const spec = Object.hasOwn(AUDIO_ARGS,key) ? AUDIO_ARGS[key] : null;
   if (!spec) return { path: sourcePath, converted: false, note: I18N.t("аудиоформат {0} не поддержан", format) };
   if (!ffmpegPath) return { path: sourcePath, converted: false, note: I18N.t("ffmpeg нет — сохранён исходный контейнер") };
 
-  const settings = readSettings();
   const codec = {
     mp3: ["-c:a", "libmp3lame"],
     m4a: ["-c:a", "aac", "-f", "ipod"],
@@ -1892,11 +1645,12 @@ async function saveAnnotated(payload) {
   const dir = shotsDir();
   await fsp.mkdir(dir, { recursive: true });
 
-  const base = String(payload?.baseName || "shot").replace(/\.[^.]+$/, "");
+  const base = path.basename(String(payload?.baseName || "shot")).replace(/[<>:"|?*]/g,"_").replace(/\.[^.]+$/, "");
   const stamp = stampName("").replace("ScreenRevesane_", "");
   const outPath = await uniquePath(path.join(dir, `${base}_markup_${stamp}${ext}`));
   const base64 = String(dataUrl).replace(/^data:image\/[a-z+]+;base64,/, "");
-  await fsp.writeFile(outPath, Buffer.from(base64, "base64"));
+  await fsp.writeFile(outPath,Buffer.from(base64,"base64"),{flag:"wx"});
+  await library.remember(outPath);
   return { ok: true, path: outPath, size: (await fsp.stat(outPath)).size };
 }
 
@@ -1913,7 +1667,10 @@ function probeMedia(filePath) {
     child.stdout.on("data", (d) => {
       out += String(d);
     });
-    child.on("error", () => resolve(null));
+    child.stderr?.resume();
+    const probeTimeout=setTimeout(()=>{try{child.kill()}catch{}resolve(null)},15000);
+    child.on("error", () => { clearTimeout(probeTimeout);resolve(null);});
+    child.once("close",()=>clearTimeout(probeTimeout));
     child.on("close", (code) => {
       if (code !== 0) return resolve(null);
       try {
@@ -1921,6 +1678,7 @@ function probeMedia(filePath) {
         const video = (parsed.streams ?? []).find((s) => s.codec_type === "video");
         const audio = (parsed.streams ?? []).find((s) => s.codec_type === "audio");
         resolve({
+          format: String(parsed.format?.format_name||""),
           width: Number(video?.width) || 0,
           height: Number(video?.height) || 0,
           codec: String(video?.codec_name || ""),
@@ -1928,7 +1686,9 @@ function probeMedia(filePath) {
           pixFmt: String(video?.pix_fmt || ""),
           hasAudio: Boolean(audio),
           audioCodec: String(audio?.codec_name || ""),
-          duration: Number(parsed.format?.duration) || 0,
+          duration: Number(parsed.format?.duration) || Number(video?.duration) || Number(audio?.duration) || 0,
+          videoDuration: Number(video?.duration)||0,
+          audioDuration: Number(audio?.duration)||0,
         });
       } catch {
         resolve(null);
@@ -1937,107 +1697,49 @@ function probeMedia(filePath) {
   });
 }
 
-/** Склейка нескольких записей в один файл. */
-async function mergeMedia({ paths }) {
-  if (!Array.isArray(paths) || paths.length < 2) return { ok: false, reason: "need-two" };
-  if (!ffmpegPath) return { ok: false, reason: "no-ffmpeg" };
-  for (const item of paths) {
-    try {
-      await fsp.access(item);
-    } catch {
-      return { ok: false, reason: "missing-file", error: item };
-    }
-  }
-
-  const probes = [];
-  for (const item of paths) probes.push(await probeMedia(item));
-  const width = probes[0]?.width || 1920;
-  const height = probes[0]?.height || 1080;
-  const allAudio = probes.every((p) => p?.hasAudio);
-  const settings = readSettings();
-
-  const args = [];
-  for (const item of paths) args.push("-i", item);
-
-  const filters = [];
-  paths.forEach((_, index) => {
-    filters.push(
-      `[${index}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-        `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1[v${index}]`,
-    );
-    if (allAudio) filters.push(`[${index}:a]aresample=48000,aformat=channel_layouts=stereo[a${index}]`);
-  });
-  const inputs = paths.map((_, index) => (allAudio ? `[v${index}][a${index}]` : `[v${index}]`)).join("");
-  filters.push(`${inputs}concat=n=${paths.length}:v=1:a=${allAudio ? 1 : 0}[outv]${allAudio ? "[outa]" : ""}`);
-
-  const outPath = await uniquePath(path.join(path.dirname(paths[0]), `${stampName("")}_merged.mp4`));
-  const maps = allAudio ? ["-map", "[outv]", "-map", "[outa]"] : ["-map", "[outv]"];
-  const fps = Number(settings.fps) || 30;
-  const keySec = Number(settings.keyframeSec) || 1;
-  const full = [
-    ...args,
-    "-filter_complex", filters.join(";"),
-    ...maps,
-    "-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-    "-g", String(Math.max(1, Math.round(fps * keySec))),
-    ...(allAudio ? audioTailArgs(settings) : []),
-    "-movflags", "+faststart",
-    outPath,
-  ];
-
-  const run = await runFfmpeg(full);
-  if (!run.ok) return { ok: false, reason: "ffmpeg", error: run.error };
-  const st = await fsp.stat(outPath).catch(() => null);
-  return { ok: true, path: outPath, size: st?.size ?? 0, merged: paths.length, audio: allAudio };
+function editorWrite(dest,args,expectAudio=false) {
+  return media.editFile({dest,args,expectAudio,run:runFfmpeg,probe:probeMedia,verify:!!ffprobePath,remember:p=>library.remember(p)});
 }
-
-/** Смена скорости без рассинхрона звука. */
-async function speedMedia({ filePath, speed }) {
-  if (!filePath) return { ok: false, reason: "no-file" };
-  if (!ffmpegPath) return { ok: false, reason: "no-ffmpeg" };
-  const factor = Math.min(4, Math.max(0.25, Number(speed) || 1));
-  if (factor === 1) return { ok: false, reason: "same-speed" };
-
-  const probe = await probeMedia(filePath);
-  const hasAudio = probe?.hasAudio ?? true;
-  const tempo = factor > 2 ? "2.0,2.0" : factor < 0.5 ? "0.5,0.5" : String(factor);
-
-  const ext = path.extname(filePath) || ".mp4";
-  const outPath = await uniquePath(filePath.replace(/\.[^.]+$/, "") + `_x${String(factor).replace(".", "_")}${ext}`);
-
-  const settings = readSettings();
-  const filters = hasAudio
-    ? `[0:v]setpts=PTS/${factor}[v];[0:a]atempo=${tempo}[a]`
-    : `[0:v]setpts=PTS/${factor}[v]`;
-  const maps = hasAudio ? ["-map", "[v]", "-map", "[a]"] : ["-map", "[v]"];
-
-  const args = [
-    "-i", filePath,
-    "-filter_complex", filters,
-    ...maps,
-    "-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-    ...(hasAudio ? audioTailArgs(settings) : []),
-    "-movflags", "+faststart",
-    outPath,
-  ];
-
-  const run = await runFfmpeg(args);
-  if (!run.ok) return { ok: false, reason: "ffmpeg", error: run.error };
-  const st = await fsp.stat(outPath).catch(() => null);
-  return {
-    ok: true,
-    path: outPath,
-    size: st?.size ?? 0,
-    speed: factor,
-    durationBefore: probe?.duration ?? 0,
-  };
+async function mergeMedia({paths}) {
+  if(!Array.isArray(paths)||paths.length<2) return {ok:false,reason:"need-two"};
+  if(!ffmpegPath||!ffprobePath) return {ok:false,reason:"no-ffmpeg"};
+  try {
+    const probes=[];
+    for(const p of paths) probes.push(await probeMedia(p));
+    const {args,audio}=media.joinArgs(paths,probes,readSettings());
+    const result=await editorWrite(path.join(path.dirname(paths[0]),stampName("")+"_merged.mp4"),args,audio);
+    return {...result,audio,merged:paths.length};
+  } catch(err){return {ok:false,error:err.message};}
 }
-
-// ─────────────────────────────────────────────── обрезка и кадры
-
+async function speedMedia({filePath,speed}) {
+  const factor=Number(speed);
+  if(![0.5,1.5,2].includes(factor)) return {ok:false,reason:"invalid-speed"};
+  const probe=await probeMedia(filePath);
+  if(!probe?.width) return {ok:false,reason:"no-video"};
+  const dest=filePath.replace(/\.[^.]+$/,"")+"_x"+String(factor).replace(".","_")+media.editorExt(filePath);
+  const args=["-i",filePath,"-vf","setpts=(PTS-STARTPTS)/"+factor,
+    ...(probe.hasAudio ? ["-af","atempo="+factor] : ["-an"]),...media.editorArgs(dest,readSettings())];
+  const result=await editorWrite(dest,args,probe.hasAudio);
+  return {...result,speed:factor,durationBefore:probe.duration};
+}
+async function exportHigh({filePath}) {
+  const probe=await probeMedia(filePath);
+  if(!probe?.width) return {ok:false,reason:"no-video"};
+  const settings={...readSettings(),videoCodec:"h264",audioCodec:"aac",fastSave:false};
+  let r;
+  try {
+    r=await convertContainer(filePath,"mp4",{probe,settings,forceHigh:true});
+    const p=await probeMedia(r.path);
+    if(!media.valid(p,false,probe.hasAudio) || !/high/i.test(p.profile) || media.shortBy(p,probe.duration*1000)) throw Error("Проверка экспорта не пройдена");
+    const file=await publish(r.path,filePath.replace(/\.[^.]+$/,"")+"_High.mp4");
+    await library.remember(file);
+    return {ok:true,path:file};
+  } catch(err){return {ok:false,error:err.message};}
+  finally {if(r?.path && r.path!==filePath) await fsp.unlink(r.path).catch(()=>{});}
+}
 function runFfmpeg(args) {
   return new Promise((resolve) => {
-    const child = spawn(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", ...args], { windowsHide: true });
+    const child = spawn(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-nostdin", "-n", ...args], { windowsHide: true });
     let stderr = "";
     child.stderr.on("data", (d) => {
       stderr += String(d);
@@ -2061,7 +1763,7 @@ function runFfmpegProgress(args, onTick) {
       [
         "-hide_banner", "-loglevel", "error", "-nostats",
         "-progress", "pipe:1", "-stats_period", "0.2",
-        "-y", ...args,
+        "-n", ...args,
       ],
       { windowsHide: true },
     );
@@ -2107,16 +1809,11 @@ async function trimMedia({ filePath, startSec, endSec, accurate = true }) {
   const ext = path.extname(filePath) || ".mp4";
   const base = path.basename(filePath, ext);
   const stamp = `${start.toFixed(2)}-${end.toFixed(2)}`.replace(/\./g, "s");
-  const outPath = await uniquePath(path.join(path.dirname(filePath), `${base}_trim_${stamp}${ext}`));
-  const common = ["-ss", String(start), "-to", String(end), "-i", filePath];
-  const args = accurate
-    ? [...common, "-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-       "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", outPath]
-    : [...common, "-c", "copy", outPath];
-  const run = await runFfmpeg(args);
-  if (!run.ok) return { ok: false, reason: "ffmpeg", error: run.error };
-  const st = await fsp.stat(outPath).catch(() => null);
-  return { ok: true, path: outPath, size: st?.size ?? 0, accurate, durationSec: end - start };
+  const dest=path.join(path.dirname(filePath),base+"_trim_"+stamp+(accurate?media.editorExt(filePath):ext));
+  const args=["-ss",String(start),"-i",filePath,"-t",String(end-start),
+    ...(accurate?media.editorArgs(dest,readSettings()):["-c","copy"])];
+  const result=await editorWrite(dest,args,Boolean((await probeMedia(filePath))?.hasAudio));
+  return {...result,accurate,durationSec:end-start};
 }
 
 async function snapshotFromVideo({ filePath, atSec }) {
@@ -2125,21 +1822,25 @@ async function snapshotFromVideo({ filePath, atSec }) {
   const dir = shotsDir();
   await fsp.mkdir(dir, { recursive: true });
   const outPath = path.join(dir, stampName(".png"));
-  const run = await runFfmpeg([
-    "-ss", String(Math.max(0, Number(atSec) || 0)),
-    "-i", filePath,
-    "-frames:v", "1",
-    outPath,
-  ]);
-  if (!run.ok) return { ok: false, reason: "ffmpeg", error: run.error };
-  const st = await fsp.stat(outPath).catch(() => null);
-  return { ok: true, path: outPath, size: st?.size ?? 0 };
+  return editorWrite(outPath,["-ss",String(Math.max(0,Number(atSec)||0)),"-i",filePath,"-frames:v","1"],false);
 }
 
 async function deleteMedia({ filePath }) {
   if (!filePath) return { ok: false, reason: "no-file" };
   try {
+    if (busy() || clearing || editorJobs.size || !await inLibrary(filePath,roots())) return {ok:false,reason:"busy"};
+    const initial=await identity(filePath);
+    if (!await library.owned(filePath)) {
+      const choice=await dialog.showMessageBox(mainWindow,{
+        type:"warning",buttons:[I18N.t("Отмена"),I18N.t("Переместить в корзину")],cancelId:0,defaultId:0,
+        message:I18N.t("Этот файл не зарегистрирован в программе или был изменён. Переместить его в корзину?"),
+        detail:filePath,
+      });
+      if (choice.response!==1) return {ok:false,canceled:true};
+    }
+    if (!await inLibrary(filePath,roots()) || await identity(filePath)!==initial) return {ok:false,reason:"changed"};
     await shell.trashItem(filePath);
+    await library.update(entries=>entries.delete(key(filePath))).catch(()=>{});
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -2175,12 +1876,9 @@ async function makePreview(filePath, options = {}) {
   await fsp.mkdir(previewDir, { recursive: true });
   const st = await fsp.stat(filePath).catch(() => null);
   if (!st) return fail("SR3001", { reason: "not-found" });
-  const key = `${path.basename(filePath, ext)}-${st.size}-${Math.round(st.mtimeMs)}`.replace(/[^\w.-]+/g, "_");
-  const outPath = path.join(previewDir, `${key}.mp4`);
-  // Пишем в отдельный файл и переименовываем только после успеха: недоделанный
-  // прокси не должен попасть в кэш как готовый. Расширение .mp4 обязано остаться
-  // в конце имени — иначе ffmpeg не может выбрать муксер по имени файла.
-  const partPath = path.join(previewDir, `${key}.part.mp4`);
+  const key = createHash("sha256").update(JSON.stringify([filePath,await identity(filePath)])).digest("hex");
+  const outPath = path.join(previewDir,key+".mp4");
+  const partPath = tempName(outPath);
   const note = I18N.t("предпросмотр в пониженном качестве");
 
   let ready = false;
@@ -2203,7 +1901,6 @@ async function makePreview(filePath, options = {}) {
   const probe = await probeMedia(filePath);
   const durationSec = Number(probe?.duration) || 0;
 
-  await fsp.rm(partPath, { force: true }).catch(() => {});
   sendPreviewProgress({
     filePath,
     phase: "encode",
@@ -2233,8 +1930,8 @@ async function makePreview(filePath, options = {}) {
     log.error("preview", `прокси не собрался для ${path.basename(filePath)}: ${String(run.error).slice(0, 300)} [SR3001]`);
     return fail("SR3001", { error: run.error });
   }
-  await fsp.rm(outPath, { force: true }).catch(() => {});
   try {
+    if (ffprobePath && !media.valid(await probeMedia(partPath),false,probe?.hasAudio)) throw Error("Ошибка проверки предпросмотра");
     await fsp.rename(partPath, outPath);
   } catch (err) {
     await fsp.rm(partPath, { force: true }).catch(() => {});
@@ -2276,84 +1973,105 @@ async function uniquePath(candidate) {
   return candidate;
 }
 
+function displayChanged(display) {
+  armEpoch++;
+  capture.prewarmTarget=null;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send("sources:changed");
+  if (capture.active && capture.target?.kind==="screen" &&
+      (capture.target.displayId==null || String(capture.target.displayId)===String(display.id))) {
+    capture.session.displayChanged=true;
+    mainWindow.webContents.send("record:command","stop");
+  }
+}
 function displayForTarget(target) {
   if (!target) return null;
   const displays = screen.getAllDisplays();
-  if (target.displayId) {
+  if (target.kind==="screen" && target.displayId==null && displays.length>1) return null;
+  if (target.displayId!=null && target.kind==="screen") {
     const byId = displays.find((d) => String(d.id) === String(target.displayId));
-    if (byId) return byId;
+    return byId ?? null;
   }
   return screen.getPrimaryDisplay();
 }
 
-async function startCapture(payload) {
-  if (capture.active) return fail("SR1003", { reason: "already-recording" });
-
-  const target = payload?.target;
-  if (!target?.sourceId) return fail("SR1002", { reason: "no-source" });
-
-  const settings = readSettings();
-  const dir = outputDir();
-  await fsp.mkdir(dir, { recursive: true });
-
-  const ext = [".mp4", ".webm", ".ivf"].includes(payload.ext) ? payload.ext : ".webm";
-  const filePath = await uniquePath(path.join(dir, stampName(ext)));
-  // Пишем в <имя>.part.<ext>: недописанная запись не выглядит готовым файлом,
-  // а при падении процесса её можно попробовать починить (см. recoverPartFiles).
-  const partPath = filePath.replace(/(\.[^.]+)$/, ".part$1");
-  // Движок WebCodecs пишет видео в IVF, звук — отдельным Opus/WebM рядом.
-  capture.audioPath = ext === ".ivf" ? filePath.replace(/\.ivf$/i, "_audio.webm") : null;
-  capture.audioPartPath =
-    ext === ".ivf" ? partPath.replace(/\.part\.ivf$/i, ".part_audio.webm") : null;
-  capture.audioStream = null;
-
-  capture.target = target;
-  capture.filePath = filePath;
-  capture.partPath = partPath;
-  capture.ext = ext;
-  capture.audio = Boolean(payload.audio);
-  capture.selfVisible = Boolean(payload.selfVisible);
-  // Защита от захвата выставляется явно под цель записи: перечисление
-  // источников могло оставить свои окна «открытыми», а запись своего окна —
-  // наоборот, требует их снять. Иначе после списка оставался гонный статус.
-  if (capture.selfVisible) setSelfProtection(false);
-  else setSelfProtection(readSettings().hideSelf !== false);
-  try {
-    capture.stream = fs.createWriteStream(partPath);
-  } catch (err) {
-    log.error("capture", `не открылся поток записи ${partPath}: ${err.message} [SR1001]`);
-    return fail("SR1001", { reason: "write-stream", error: err.message });
-  }
-  capture.stream.on("error", (err) => {
-    log.error("capture", `ошибка записи в ${partPath}: ${err.message} [SR1001]`);
-  });
-  capture.active = true;
-  capture.startedAt = Date.now();
-  log.info(
-    "capture",
-    `старт: ${target.kind || "?"} → ${path.basename(filePath)} (${ext}, звук: ${Boolean(payload.audio)})`,
-  );
-
-  // Авто-остановка: «Автоматическая остановка» на главной панели.
-  // Отсчёт стартует не здесь, а с первого записанного чанка (см. capture:chunk):
-  // старт MediaRecorder на медленной машине занимает секунды, и таймер,
-  // взведённый заранее, успевал сработать до того, как запись станет активной.
+const DISK_RESERVE=128*1024*1024;
+async function freeBytes(dir) {
+  const stat=await fsp.statfs(dir);
+  return Number(stat.bavail)*Number(stat.bsize);
+}
+function captureFault(err) {
+  if(capture.issue) return;
+  capture.issue=err;
+  log.error("capture",String(err.message)+" [SR1001]");
+  if(!mainWindow?.isDestroyed())mainWindow?.webContents.send("record:command","stop");
+}
+function releaseCapture() {
   clearTimeout(capture.autostopTimer);
-  capture.autostopTimer = null;
-  const minutes = Number(settings.autostopMin) || 0;
-  capture.autostopMin = minutes;
-  capture.autostopArmedAt = 0;
-
-  // Поток позиции курсора для подсветки в кадре.
   clearInterval(capture.cursorTimer);
-  capture.cursorTimer = setInterval(() => {
-    if (!capture.active) return;
-    const live = readSettings();
-    if (!live.cursorHighlight) return;
-    const point = screen.getCursorScreenPoint();
-    mainWindow?.webContents.send("cursor:point", point);
-  }, 40);
-
+  clearInterval(capture.diskTimer);
+  capture.active=false; capture.target=null; capture.audioTarget=null; capture.prewarmTarget=null;
+  hidePanel(); hideRecordingFrame();
+  setSelfProtection(readSettings().hideSelf!==false);
+}
+function idleCapture() {
+  Object.assign(capture,{phase:"idle",session:null,sink:null,settings:null,finalizing:null,issue:null,autostopArmedAt:0});
+}
+async function startCapture(payload) {
+  if (busy() || quittingAfterSave) return fail("SR1003",{reason:"already-recording"});
+  const target=payload?.target;
+  if(typeof target?.sourceId!=="string" || !["screen","window"].includes(target.kind) ||
+      !target.sourceId.startsWith(target.kind+":") || (payload.region && target.kind!=="screen") ||
+      (target.kind==="screen" && !displayForTarget(target))) return fail("SR1002",{reason:"display-changed"});
+  const settings=readSettings();
+  const dir=outputDir();
+  const ext=payload.ext===".mp4"?".mp4":".webm";
+  const base=stampName("");
+  const filePath=path.join(dir,base+ext);
+  armEpoch++; capture.phase="opening"; capture.audioTarget=null; capture.prewarmTarget=null;
+  try {
+    const region=payload.region;
+    if(region) {
+      const d=screen.getAllDisplays().find(x=>String(x.id)===String(region.displayId));
+      if(!d || String(target.displayId)!==String(d.id) ||
+          d.bounds.width!==region.displaySize?.width || d.bounds.height!==region.displaySize?.height ||
+          (region.scaleFactor && d.scaleFactor!==region.scaleFactor) ||
+          ![region.x,region.y,region.width,region.height].every(Number.isFinite) ||
+          region.width<2 || region.height<2 || region.x<0 || region.y<0 ||
+          region.x+region.width>d.bounds.width || region.y+region.height>d.bounds.height) {
+        idleCapture(); return fail("SR1002",{reason:"display-changed"});
+      }
+    }
+    await fsp.mkdir(dir,{recursive:true});
+    if(await freeBytes(dir).catch(()=>Infinity)<DISK_RESERVE) throw Error(I18N.t("Недостаточно места на диске"));
+    const sess=await library.begin(dir,base,ext,Boolean(payload.audio));
+    capture.session=sess;
+    capture.settings=settings;
+    if (target.kind==="screen" && !displayForTarget(target)) throw Error(I18N.t("Экран недоступен"));
+    capture.target=target;
+    capture.sink=await Sink.open(sess.source,captureFault);
+    capture.active=true;capture.startedAt=Date.now();capture.phase="recording";
+    setSelfProtection(!payload.selfVisible && settings.hideSelf!==false);
+    log.info("capture","старт: "+target.kind+" → "+path.basename(filePath)+" / "+sess.id);
+    const minutes=Number(settings.autostopMin)||0;
+    capture.autostopMin=minutes;
+    capture.cursorTimer=setInterval(()=>{
+      if(!capture.active || !readSettings().cursorHighlight) return;
+      mainWindow?.webContents.send("cursor:point",screen.getCursorScreenPoint());
+    },40);
+    let checking=false;
+    capture.diskTimer=setInterval(async()=>{
+      if(checking || !capture.active) return;
+      checking=true;
+      const bytes=await freeBytes(dir).catch(()=>Infinity);
+      checking=false;
+      if(capture.session!==sess || !capture.active) return;
+      const rate=capture.sink.bytes / Math.max(1,(Date.now()-capture.startedAt)/1000);
+      if(bytes<DISK_RESERVE+rate*6 && !sess.diskLow){
+        sess.diskLow=true;
+        mainWindow?.webContents.send("record:command","stop");
+      }
+    },3000);
   if (settings.showPanel) showPanel(settings.panelStyle);
 
   const display = displayForTarget(target);
@@ -2372,7 +2090,7 @@ async function startCapture(payload) {
         types: ["screen", "window"],
         thumbnailSize: thumbSize,
       });
-      const own = sources.find((s) => s.id === target.sourceId);
+      const own = media.selectSource(target,sources);
       if (own && !own.thumbnail.isEmpty()) placeholder = own.thumbnail.toDataURL();
     } catch {
       /* без заглушки: первые кадры будут чёрными */
@@ -2380,7 +2098,7 @@ async function startCapture(payload) {
   }
 
   return {
-    ok: true,
+    ok: true, sessionId:sess.id,
     filePath,
     ext,
     placeholder,
@@ -2393,6 +2111,14 @@ async function startCapture(payload) {
       : null,
     autostopMin: minutes,
   };
+  } catch(err) {
+    log.error("capture",err.message);
+    await capture.sink?.close().catch(()=>{});
+    const sess=capture.session;
+    if(sess && !capture.sink?.bytes) await discardEmpty(sess);
+    releaseCapture(); idleCapture();
+    return fail("SR1001",{reason:"open",error:err.message});
+  }
 }
 
 function chunkToBuffer(chunk) {
@@ -2422,344 +2148,134 @@ function armAutostop() {
   }, Math.max(5_000, minutes * 60_000));
 }
 
-async function finishCapture(payload = {}) {
-  if (!capture.active) return fail("SR1004", { reason: "not-recording" });
-
-  const filePath = capture.filePath;
-  const partPath = capture.partPath;
-  const ext = capture.ext;
-  const startedAt = capture.startedAt;
-  const ws = capture.stream;
-  const wasAudio = Boolean(capture.audio);
-  const wasSelfVisible = Boolean(capture.selfVisible);
-  const audioPartPath = capture.audioPartPath;
-  const audioPath = capture.audioPath;
-  const audioWs = capture.audioStream;
-
-  capture.active = false;
-  capture.target = null;
-  capture.stream = null;
-  capture.filePath = null;
-  capture.partPath = null;
-  capture.audio = false;
-  capture.selfVisible = false;
-  capture.audioPath = null;
-  capture.audioPartPath = null;
-  capture.audioStream = null;
-  if (wasSelfVisible) setSelfProtection(readSettings().hideSelf !== false);
-  clearTimeout(capture.autostopTimer);
-  capture.autostopTimer = null;
-  capture.autostopArmedAt = 0;
-  clearInterval(capture.cursorTimer);
-  hidePanel();
-  hideRecordingFrame();
-
-  await new Promise((resolve) => {
-    if (!ws) return resolve();
-    ws.end(resolve);
-  });
-
-  // Аудио-дорожка движка WebCodecs: закрываем поток и переименовываем вместе
-  // с видео. Пустой файл (< 512 Б) удаляем — записи без звука он не нужен.
-  let audioSource = null;
-  if (audioPath) {
-    await new Promise((resolve) => (audioWs ? audioWs.end(resolve) : resolve()));
-    if (audioPartPath) {
-      try {
-        await fsp.rename(audioPartPath, audioPath);
-      } catch (err) {
-        log.warn("capture", `аудио-дорожка не переименована: ${err.message} [SR2003]`);
-      }
-    }
-    try {
-      const stat = await fsp.stat(audioPath);
-      if (stat.size > 512) audioSource = audioPath;
-      else await fsp.unlink(audioPath).catch(() => {});
-    } catch {
-      /* файла нет — запись без звука */
-    }
-  }
-
-  // Снимаем суффикс .part только когда поток закрыт: до этого файл считается
-  // недописанным. Если переименовать не вышло — работаем с .part как с файлом,
-  // чтобы запись не пропала из-за прав на папку.
-  let sourcePath = filePath;
-  if (partPath && partPath !== filePath) {
-    try {
-      await fsp.rename(partPath, filePath);
-    } catch (err) {
-      sourcePath = partPath;
-      log.warn("capture", `не удалось переименовать ${path.basename(partPath)}: ${err.message} [SR2003]`);
-    }
-  }
-
-  const settings = readSettings();
-  const wanted = String(settings.videoContainer || "auto").toLowerCase();
-  const codecWanted = String(settings.videoCodec || "auto").toLowerCase();
-  const encoderWanted = String(settings.videoEncoder || "auto").toLowerCase();
-  // Профиль Chromium-файла: если там уже H.264 High, повторный перекод не нужен.
-  const sourceProbe = wasAudio ? null : await probeMedia(sourcePath);
-  const sourceIsH264 = /^(h264|avc1)$/i.test(String(sourceProbe?.codec || ""));
-  const sourceIsHighH264 = sourceIsH264 && /high/i.test(String(sourceProbe?.profile || ""));
-  // Явный кодек требует перекода, даже если контейнер совпал с родным для Chromium.
-  const targetContainer = wanted === "auto"
-    ? (codecWanted !== "auto" ? containerForCodec(codecWanted) : "auto")
-    : wanted;
-  let finalPath = sourcePath;
-  let converted = false;
-  let note = null;
-  let failCode = null;
-
-  // Водяной знак можно только впечатать в кадр — значит, нужен перекод,
-  // даже когда контейнер «как у Chromium» и без знака перекода бы не было.
-  const wmSettings = watermark.fromSettings(settings);
-  let wmPlan = null;
-  if (watermark.isActive(wmSettings)) {
-    if (wasAudio) {
-      note = I18N.t("водяной знак не накладывается на аудиозапись");
-    } else {
-      wmPlan = watermark.plan(wmSettings);
-      if (wmPlan?.error) {
-        note = I18N.t("водяной знак не наложен: {0}", wmPlan.error);
-        failCode = "SR2002";
-        log.warn("watermark", `${note} [SR2002]`);
-        wmPlan = null;
-      }
-    }
-  }
-
-  if (ext === ".ivf" && !wasAudio) {
-    // Движок WebCodecs: VP9/IVF (+ звук Opus/WebM отдельно). Финальный формат
-    // собирается ffmpeg'ом одной сборкой; WebM — copy без перекода.
-    const result = await finalizeIvfCapture({
-      videoPath: sourcePath,
-      audioPath: audioSource,
-      settings,
-      target: targetContainer === "auto" ? "mp4" : targetContainer,
-      wmPlan,
-    });
-    finalPath = result.path;
-    converted = result.converted;
-    note = result.note ?? null;
-    if (result.ok === false) {
-      failCode = /ffmpeg/i.test(String(result.note || "")) ? "SR5001" : "SR2002";
-      log.error("capture", `${note || "сборка не удалась"} [${failCode}]`);
-    } else if (converted) {
-      for (const item of [sourcePath, audioSource].filter(Boolean)) {
-        if (item !== finalPath) await fsp.unlink(item).catch(() => {});
-      }
-    }
-  } else if (wasAudio) {
-    const result = await convertAudio(sourcePath, settings.audioFormat);
-    finalPath = result.path;
-    converted = result.converted;
-    note = result.note ?? note;
-    if (converted && finalPath !== sourcePath) await fsp.unlink(sourcePath).catch(() => {});
-  } else if (wmPlan) {
-    // Со знаком всегда перекодируем: цель — тот контейнер, что выбран (или MP4 по умолчанию).
-    const wmTarget = targetContainer === "auto" ? "mp4" : targetContainer;
-    const result = await convertContainer(sourcePath, wmTarget, {
-      force: true,
-      watermark: wmPlan,
-    });
-    finalPath = result.path;
-    converted = result.converted;
-    note = result.note ?? null;
-    // Проверяем только `converted`: при совпадении контейнера ffmpeg пишет
-    // `<имя>_conv.mp4` и подменяет им исходник, поэтому путь остаётся прежним,
-    // а знак при этом уже в кадре.
-    if (!converted) {
-      failCode = "SR2002";
-      note = note || I18N.t("водяной знак не наложен: перекод не удался");
-      log.error("watermark", `${note} [SR2002]`);
-    } else {
-      if (finalPath !== sourcePath) await fsp.unlink(sourcePath).catch(() => {});
-      log.info("watermark", `наложен (${wmPlan.mode}), контейнер ${wmTarget.toUpperCase()}`);
-    }
-  } else if (targetContainer === "auto") {
-    if (ext === ".mp4" && encoderWanted !== "copy" && sourceIsH264 && !sourceIsHighH264) {
-      // Chromium пишет H.264 Baseline/Constrained Baseline — перекодируем в High.
-      const result = await convertContainer(sourcePath, "mp4", { force: true });
-      finalPath = result.path;
-      converted = result.converted;
-      note = result.note ?? null;
-      if (!converted) {
-        failCode = "SR2002";
-        note = note || I18N.t("профиль High не применён: перекод не удался");
-        log.error("capture", `${note} [SR2002]`);
-      } else if (finalPath !== sourcePath) {
-        await fsp.unlink(sourcePath).catch(() => {});
-      }
-    } else if (ext === ".webm" && ffmpegPath) {
-      try {
-        finalPath = await convertToMp4(sourcePath);
-        converted = true;
-        await fsp.unlink(sourcePath).catch(() => {});
-      } catch (err) {
-        note = I18N.t("перекод в MP4 не удался: {0}", err.message);
-        failCode = "SR2002";
-        log.error("capture", `${note} [SR2002]`);
-      }
-    } else if (ext === ".webm") {
-      note = I18N.t("ffmpeg не найден — сохранён WebM");
-      failCode = "SR5001";
-    }
-  } else {
-    const targetVideoKey = CONTAINER_CODECS[targetContainer]
-      ? resolveCodecs(targetContainer, settings)?.videoKey
-      : null;
-    const forceHighProfile =
-      encoderWanted !== "copy" &&
-      targetVideoKey === "h264" &&
-      sourceIsH264 &&
-      !sourceIsHighH264;
-    const result = await convertContainer(sourcePath, targetContainer, {
-      force: codecWanted !== "auto" || forceHighProfile,
-    });
-    finalPath = result.path;
-    converted = result.converted;
-    note = result.note ?? null;
-    if (result.ok === false) failCode = /ffmpeg/i.test(String(result.note || "")) ? "SR5001" : "SR2002";
-    if (converted && finalPath !== sourcePath) await fsp.unlink(sourcePath).catch(() => {});
-  }
-
-  let size = 0;
-  try {
-    size = (await fsp.stat(finalPath)).size;
-  } catch {
-    /* файла нет — вернём 0 */
-  }
-
-  // Проверка «файл короче сессии»: раньше последний чанк записи терялся, и
-  // сессия на 16 с превращалась в файл на 11 с — по логу это было незаметно.
-  // Теперь расхождение видно сразу, с кодом SR2004.
-  const recordedMs = Number(payload.recordedMs) || Date.now() - startedAt;
-  if (!wasAudio && recordedMs > 3000) {
-    const probed = await probeMedia(finalPath);
-    const fileMs = Math.round((Number(probed?.duration) || 0) * 1000);
-    const lostMs = recordedMs - fileMs;
-    if (fileMs > 0 && lostMs > Math.max(1500, recordedMs * 0.12)) {
-      log.warn(
-        "capture",
-        `файл короче записи на ${(lostMs / 1000).toFixed(1)} с: сессия ${recordedMs} мс, ` +
-          `в файле ${fileMs} мс [SR2004]`,
-      );
-      note = note ? I18N.t("{0} · файл короче сессии", note) : I18N.t("файл короче сессии");
-    }
-  }
-
-  // Пустой файл — не результат: убираем и говорим об этом прямо.
-  if (size === 0) {
-    await fsp.unlink(finalPath).catch(() => {});
-    log.error("capture", `пустой файл записи удалён (длительность ${Date.now() - startedAt} мс) [SR2001]`);
-    return fail("SR2001", { reason: "empty-recording", durationMs: Date.now() - startedAt });
-  }
-
-  log.info(
-    "capture",
-    `стоп: ${path.basename(finalPath)} · ${size} Б · ${Date.now() - startedAt} мс · перекод ${converted}${note ? ` · ${note}` : ""}`,
-  );
-
-  return {
-    ok: true,
-    path: finalPath,
-    size,
-    converted,
-    note,
-    code: failCode,
-    durationMs: Date.now() - startedAt,
-  };
+async function discardEmpty(s) {
+  const st=await fsp.stat(s.source).catch(()=>null);
+  if(st?.size) return;
+  if(st) await fsp.unlink(s.source).catch(()=>{});
+  await fsp.rmdir(s.folder).catch(()=>{});
+  await fsp.unlink(s.manifest).catch(()=>{});
 }
-
-async function abortCapture() {
-  if (!capture.active) return { ok: false };
-  const filePath = capture.filePath;
-  const partPath = capture.partPath;
-  const ws = capture.stream;
-  const wasSelfVisible = Boolean(capture.selfVisible);
-  const audioWs = capture.audioStream;
-  const audioPartPath = capture.audioPartPath;
-  const audioPath = capture.audioPath;
-  capture.active = false;
-  capture.target = null;
-  capture.stream = null;
-  capture.filePath = null;
-  capture.partPath = null;
-  capture.audio = false;
-  capture.selfVisible = false;
-  capture.audioStream = null;
-  capture.audioPartPath = null;
-  capture.audioPath = null;
-  if (wasSelfVisible) setSelfProtection(readSettings().hideSelf !== false);
-  clearTimeout(capture.autostopTimer);
-  capture.autostopTimer = null;
-  capture.autostopArmedAt = 0;
-  clearInterval(capture.cursorTimer);
-  hidePanel();
-  hideRecordingFrame();
-  await new Promise((resolve) => (ws ? ws.end(resolve) : resolve()));
-  if (audioWs) await new Promise((resolve) => audioWs.end(resolve));
-  if (partPath) await fsp.unlink(partPath).catch(() => {});
-  if (audioPartPath) await fsp.unlink(audioPartPath).catch(() => {});
-  if (audioPath) await fsp.unlink(audioPath).catch(() => {});
-  if (filePath) await fsp.unlink(filePath).catch(() => {});
-  log.warn("capture", `запись отменена, файл удалён: ${path.basename(filePath || "?")}`);
-  return { ok: true };
-}
-
-/**
- * Подбирает недописанные записи, оставшиеся после падения приложения или
- * выключения питания: `*.part.*` старше минуты (активную запись не трогаем)
- * пытается привести в читаемый вид через `ffmpeg -c copy`.
- */
-async function recoverPartFiles() {
-  const dir = outputDir();
-  let names = [];
+async function receiveChunk(chunk) {
+  if(!capture.active || !capture.sink || chunk?.sessionId!==capture.session.id) return {ok:false,reason:"stale-session"};
+  const buf=chunkToBuffer(chunk.buffer);
   try {
-    names = await fsp.readdir(dir);
-  } catch {
-    return { fixed: 0, kept: 0 };
-  }
-  const parts = names.filter(
-    (name) => /\.part\.[^.]+$/i.test(name) || /\.part_audio\.webm$/i.test(name),
-  );
-  let fixed = 0;
-  let kept = 0;
-  for (const name of parts) {
-    const partPath = path.join(dir, name);
-    const st = await fsp.stat(partPath).catch(() => null);
-    if (!st || !st.size) continue;
-    if (Date.now() - st.mtimeMs < 60_000) continue; // возможно, запись ещё идёт
-    const finalPath = path.join(
-      dir,
-      /\.part_audio\.webm$/i.test(name)
-        ? name.replace(/\.part_audio\.webm$/i, "_audio.webm")
-        : name.replace(/\.part(\.[^.]+)$/i, "$1"),
-    );
-    log.warn("capture", `найден недописанный файл ${name} (${st.size} Б), пробую починить [SR2003]`);
-    if (!ffmpegPath) {
-      kept += 1;
-      log.error("capture", `ремонт невозможен без ffmpeg: ${name} [SR5001]`);
-      continue;
+    await capture.sink.push(chunk.seq,buf);
+    armAutostop();
+    return {ok:true};
+  } catch(err) { return {ok:false,error:err.message}; }
+}
+function finishCapture(payload={}) {
+  if(!capture.session || payload.sessionId!==capture.session.id) return Promise.resolve(fail("SR1004"));
+  if(capture.finalizing) return capture.finalizing;
+  if(!capture.active) return Promise.resolve(fail("SR1004"));
+  capture.phase="saving";
+  releaseCapture();
+  const sess=capture.session;
+  capture.finalizing=saveSession(sess,capture.sink,capture.settings,payload)
+    .catch(async err=>{
+      log.error("capture","Не завершено: "+err.message+" / "+sess.source);
+      const size=(await fsp.stat(sess.source).catch(()=>null))?.size||0;
+      if(!size) await discardEmpty(sess);
+      return fail(size?"SR1001":"SR2001",{reason:"partial",error:err.message,partial:!!size,path:size?sess.source:null});
+    }).finally(idleCapture);
+  return capture.finalizing;
+}
+async function saveSession(sess,sink,settings,payload) {
+  const t0=Date.now();
+  await sink.close();
+  if(capture.issue || payload.error || payload.chunks!==sink.seq || payload.bytes!==sink.bytes)
+    throw capture.issue || Error(payload.error || "Запись прервана до получения всех данных");
+  if(!sink.bytes || (await fsp.stat(sess.source)).size!==sink.bytes) throw Error("Размер файла не совпадает с объёмом записи");
+  const probe=await probeMedia(sess.source);
+  // A MIME fallback may produce WebM even if the MP4 probe succeeded earlier.
+  const actualExt=probe?.format?.includes("webm")?".webm":
+    probe?.format?.includes("mp4")?".mp4":
+    /^(audio|video)\/webm/i.test(payload.mimeType)?".webm":/^(audio|video)\/mp4/i.test(payload.mimeType)?".mp4":sess.ext;
+  if(ffprobePath && !media.valid(probe,sess.audio)) throw Error("Не удалось прочитать дорожки");
+  const recordedMs=Number(payload.recordedMs)||0;
+  if(media.shortBy(probe,recordedMs)) throw Error("Файл короче записи. Проверьте сохранённый фрагмент");
+  const notes=[];
+  let result={path:sess.source,converted:false};
+  let wmPlan=null;
+  if(sess.displayChanged) notes.push(I18N.t("Запись остановлена из-за изменения параметров экрана"));
+  if(sess.diskLow) notes.push(I18N.t("Остановлено из-за нехватки места"));
+  if(!ffprobePath) notes.push(I18N.t("Сохранено без проверки дорожек"));
+  if(payload.expectAudio && probe && !probe.hasAudio) notes.push(I18N.t("Аудиодорожка отсутствует"));
+  const auto=settings.videoContainer==="auto";
+  const target=auto ? (settings.videoCodec!=="auto"?containerForCodec(settings.videoCodec):
+    (actualExt===".webm" && settings.videoEncoder==="copy"?"webm":"mp4")) : settings.videoContainer;
+  try {
+    if(probe && !sess.diskLow) {
+      if(sess.audio) result=await convertAudio(sess.source,settings.audioFormat,settings);
+      else {
+        const wm=watermark.fromSettings(settings);
+        if(watermark.isActive(wm)) {
+          wmPlan=watermark.plan(wm);
+          if(wmPlan?.error) throw Error(wmPlan.error);
+        }
+        result=await convertContainer(sess.source,target,{settings,probe,wmPlan});
+      }
+      if(result.converted) {
+        const checked=await probeMedia(result.path);
+        if(!media.valid(checked,sess.audio,probe.hasAudio && target!=="gif") ||
+           media.shortBy(checked,Math.max(recordedMs,probe.duration*1000))) throw Error("Проверка экспорта не пройдена");
+      }
+      if(result.note) notes.push(result.note);
     }
-    const isMp4 = /\.mp4$/i.test(name);
-    const isIvf = /\.ivf$/i.test(name);
-    const args = ["-i", partPath, "-c", "copy"];
-    if (isIvf) args.unshift("-f", "ivf");
-    if (isMp4) args.push("-movflags", "+faststart");
-    args.push(finalPath);
-    const run = await runFfmpeg(args);
-    if (run.ok) {
-      await fsp.unlink(partPath).catch(() => {});
-      fixed += 1;
-      log.info("capture", `починен: ${path.basename(finalPath)}`);
-    } else {
-      kept += 1;
-      log.error("capture", `ремонт не удался (${name}): ${String(run.error).slice(0, 300)} [SR2002]`);
+  } catch(err) {
+    log.warn("capture","Сохранён исходник: "+err.message);
+    if(result.path!==sess.source) await fsp.unlink(result.path).catch(()=>{});
+    result={path:sess.source,converted:false};
+    notes.push(I18N.t("Экспорт не удался, сохранён исходный файл"));
+  } finally {await watermark.cleanup(wmPlan).catch(()=>{});}
+  const dest=path.join(sess.dir,sess.base+(result.converted?path.extname(result.path):actualExt));
+  const published=await publish(result.path,dest);
+  const size=(await fsp.stat(published)).size;
+  if(result.path!==sess.source) await fsp.unlink(result.path).catch(()=>{});
+  await library.complete(sess,published).catch(e=>log.warn("library",e.message));
+  log.info("capture","стоп: "+path.basename(published)+" · "+size+" Б · сохранение "+(Date.now()-t0)+" мс · перекод "+result.converted);
+  return {ok:true,path:published,size,converted:result.converted,note:notes.join(" · ")||null,durationMs:recordedMs,saveMs:Date.now()-t0};
+}
+async function abortCapture(sessionId) {
+  const sess=capture.session;
+  if(!sess || sess.id!==sessionId || !capture.active) return {ok:false};
+  capture.phase="aborting";
+  releaseCapture();
+  try{
+    await capture.sink.close().catch(()=>{});
+    await discardEmpty(sess);
+    return {ok:true};
+  }finally {idleCapture();}
+}
+// Recovery reads only journals written by this app. Unknown .part files are never modified.
+function recoverPartFiles() {
+  if(recovery) return recovery;
+  if(capture.phase!=="idle" || !ffmpegPath || !ffprobePath) return Promise.resolve({fixed:0,kept:0});
+  recovery=(async()=>{
+    let fixed=0,kept=0;
+    for(const s of await library.pending()){
+      const dest=path.join(s.dir,s.base+"_recovered_"+s.id.slice(0,8)+s.ext);
+      const temp=tempName(dest);
+      try {
+        if(await fsp.stat(dest).catch(()=>null)) {kept++;continue;}
+        const src=await probeMedia(s.source);
+        const r=await runFfmpeg(["-i",s.source,"-c","copy",...(s.ext===".mp4"?["-movflags","+faststart"]:[]),temp]);
+        const checked=r.ok?await probeMedia(temp):null;
+        if(!media.valid(checked,s.audio,src?.hasAudio) || !checked.duration || media.shortBy(checked,src?.duration*1000)){
+          kept++;continue;
+        }
+        const file=await publish(temp,dest);
+        await library.remember(file);
+        // Keep the original for manual salvage, but do not recover the same session twice.
+        await atomicJson(s.manifest,{id:s.id,complete:true,recovered:file,original:s.source});
+        log.info("capture","Восстановлено: "+file+" · исходник: "+s.source);fixed++;
+      } catch(e){kept++;log.warn("capture",e.message);}
+      finally {await fsp.unlink(temp).catch(()=>{});}
     }
-  }
-  if (parts.length) log.info("capture", `проверка .part: найдено ${parts.length}, починено ${fixed}, оставлено ${kept}`);
-  return { fixed, kept };
+    if(fixed) mainWindow?.webContents.send("library:recovered",fixed);
+    return {fixed,kept};
+  })().finally(()=>{recovery=null;});
+  return recovery;
 }
 
 async function saveScreenshot(payload) {
@@ -2770,27 +2286,22 @@ async function saveScreenshot(payload) {
   await fsp.mkdir(dir, { recursive: true });
   const base64 = String(dataUrl).replace(/^data:image\/[a-z]+;base64,/, "");
 
-  const imageSpec = IMAGE_ARGS[format];
+  const imageSpec = Object.hasOwn(IMAGE_ARGS,format) ? IMAGE_ARGS[format] : null;
   if (!imageSpec) {
     const ext = format === "jpg" || format === "jpeg" ? ".jpg" : ".png";
     const filePath = path.join(dir, stampName(ext));
-    await fsp.writeFile(filePath, Buffer.from(base64, "base64"));
+    await fsp.writeFile(filePath,Buffer.from(base64,"base64"),{flag:"wx"});
+    await library.remember(filePath);
     return { ok: true, path: filePath, size: (await fsp.stat(filePath)).size };
   }
 
   // BMP/GIF/TIFF Chromium не отдаёт — сначала PNG, потом ffmpeg.
-  const tempPng = path.join(app.getPath("temp"), `screen-revesane-shot-${Date.now()}.png`);
-  await fsp.writeFile(tempPng, Buffer.from(base64, "base64"));
-  const outPath = path.join(dir, stampName(imageSpec.ext));
-  const run = await runFfmpeg(["-i", tempPng, ...imageSpec.args, outPath]);
-  await fsp.unlink(tempPng).catch(() => {});
-  if (!run.ok) {
-    log.error("shot", `снимок не сохранён (${format}): ${String(run.error).slice(0, 300)} [SR4001]`);
-    return fail("SR4001", { reason: "ffmpeg", error: run.error });
-  }
-  const size = (await fsp.stat(outPath)).size;
-  log.info("shot", `снимок: ${path.basename(outPath)} · ${size} Б`);
-  return { ok: true, path: outPath, size };
+  const tempPng = tempName(path.join(dir,"shot.png"));
+  await fsp.writeFile(tempPng,Buffer.from(base64,"base64"),{flag:"wx"});
+  try {
+    const result=await editorWrite(path.join(dir,stampName(imageSpec.ext)),["-i",tempPng,...imageSpec.args],false);
+    return result.ok ? result : fail("SR4001",{reason:"ffmpeg",error:result.error});
+  } finally {await fsp.unlink(tempPng).catch(()=>{});}
 }
 
 async function listLibrary() {
@@ -2804,12 +2315,11 @@ async function listLibrary() {
       continue;
     }
     for (const name of names) {
-      if (/\.part\.[^.]+$/i.test(name)) continue; // недописанная запись — не библиотека
-      if (!/\.(mp4|webm|png|jpg|jpeg|mkv|mov|gif|wmv|f4v|ts|bmp|tiff|tif|mp3|m4a|wma|aac|opus|flac|wav)$/i.test(name)) continue;
+      if(!isMedia(name)) continue;
       const full = path.join(dir, name);
       try {
         const st = await fsp.stat(full);
-        if (st.size === 0) continue; // пустые файлы не показываем
+        if (!st.isFile() || !st.size || (await fsp.lstat(full)).isSymbolicLink()) continue;
         rows.push({
           name,
           path: full,
@@ -2830,45 +2340,66 @@ async function listLibrary() {
   rows.sort((a, b) => b.mtime - a.mtime);
   return rows;
 }
-
-/**
- * Очистка библиотеки: удаляем только медиафайлы, которые показывает список,
- * и недописанные `.part` (их всё равно не починить). Чужие файлы в папке не
- * трогаем: папку могли выбрать вручную.
- */
 async function clearLibrary() {
-  const dirs = [...new Set([outputDir(), shotsDir()])];
-  const media = /\.(mp4|webm|png|jpg|jpeg|mkv|mov|gif|wmv|f4v|ts|bmp|tiff|tif|mp3|m4a|wma|aac|opus|flac|wav)$/i;
-  let removed = 0;
-  let freed = 0;
-  for (const dir of dirs) {
-    let names = [];
-    try {
-      names = await fsp.readdir(dir);
-    } catch {
-      continue;
-    }
-    for (const name of names) {
-      if (!media.test(name) && !/\.part\.[^.]+$/i.test(name)) continue;
-      const full = path.join(dir, name);
-      try {
-        const st = await fsp.stat(full);
-        if (!st.isFile()) continue;
-        await fsp.unlink(full);
-        removed += 1;
-        freed += st.size;
-      } catch {
-        /* занятый файл пропускаем */
-      }
-    }
-  }
-  log.info("library", `очистка: удалено ${removed} файлов, ${Math.round(freed / 1048576)} МБ`);
-  return { ok: true, removed, freed };
+  if(busy() || editorJobs.size) return {ok:false,reason:"busy"};
+  clearing=true;
+  try {
+    const files=[];
+    const all=await listLibrary();
+    for(const r of all) if(await library.owned(r.path)) files.push(r.path);
+    if(!files.length) return {ok:true,removed:0,freed:0,empty:true};
+    const preview=files.slice(0,12).map(f=>path.basename(f)).join("\n");
+    const confirmation=await dialog.showMessageBox(mainWindow,{
+      type:"warning",buttons:[I18N.t("Отмена"),I18N.t("Переместить в корзину")],cancelId:0,defaultId:0,
+      message:I18N.t("В корзину попадут только файлы этой версии приложения ({0}).",files.length),
+      detail:preview+(files.length>12?"\n… (+"+(files.length-12)+")":""),
+    });
+    if(confirmation.response!==1) return {ok:false,canceled:true};
+    const result=await library.trash(files,roots(),file=>shell.trashItem(file));
+    return {...result,skipped:result.skipped+all.length-files.length};
+  } finally {clearing=false;}
 }
 
 // ─────────────────────────────────────────────────────────── IPC
 
+// Scope incoming requests by the sending window, frame and action.
 function registerIpc() {
+  const chosenDirs=new Set([...roots(),OUTPUT_DIR].map(d=>key(d)));
+  const editor=new Set(["library:trim","library:snapshot","library:speed","library:merge","library:exportHigh","library:preview","library:saveAnnotated","capture:screenshot"]);
+  const region=new Set(["region:done","region:snap","region:snap-begin","region:snap-end"]);
+  const owner=channel=>region.has(channel)?regionWindow:channel==="panel:command"?panelWindow:mainWindow;
+  const trusted=(channel,e)=>{
+    const win=owner(channel);
+    return !!win && !win.isDestroyed() && e.sender===win.webContents && e.senderFrame===win.webContents.mainFrame;
+  };
+  const ipcMain={
+    on(channel,fn) {
+      nativeIpc.on(channel,(e,...args)=>{if(trusted(channel,e)) fn(e,...args)});
+    },
+    handle(channel,fn) {
+      nativeIpc.handle(channel,async(e,p)=>{
+        if(!trusted(channel,e)) return {ok:false,reason:"window"};
+        if(channel==="selftest:report"&&!AUTOMATION) return {ok:false};
+        if(channel==="shell:open"||channel==="shell:reveal"){
+          if(!await inLibrary(p,roots())) return "outside library";
+        }
+        if(channel==="library:merge"){
+          if(!Array.isArray(p?.paths)||p.paths.length<2 || p.paths.length>200) return {ok:false,reason:"invalid-files"};
+          for(const f of p.paths) if(!await inLibrary(f,roots())) return {ok:false,reason:"invalid-file"};
+        }
+        if(["library:trim","library:snapshot","library:speed","library:probe","library:preview","library:delete","library:exportHigh","library:readImage"].includes(channel)){
+          const bg=channel==="library:readImage" && typeof p?.filePath==="string" &&
+            key(path.dirname(p.filePath))===key(path.join(app.getPath("userData"),"backgrounds"));
+          if(!bg && !await inLibrary(p?.filePath,roots())) return channel==="library:probe"?null:{ok:false,reason:"invalid-file"};
+        }
+        if(editor.has(channel)){
+          if(clearing || quittingAfterSave) return {ok:false,reason:"busy"};
+          return trackJob(Promise.resolve().then(()=>fn(e,p))).catch(err=>({ok:false,error:err.message}));
+        }
+        return fn(e,p);
+      });
+    }
+  };
   ipcMain.handle("sources:list", () => showSources());
   ipcMain.handle("self:protect", (_e, enabled) => {
     setSelfProtection(Boolean(enabled));
@@ -2876,42 +2407,9 @@ function registerIpc() {
   });
 
   ipcMain.handle("capture:start", (_e, payload) => startCapture(payload));
-  ipcMain.on("capture:chunk", (_e, chunk) => {
-    // Движок WebCodecs присылает {kind: "video"|"audio", buffer}; MediaRecorder
-    // (запасной движок) — голый буфер, он идёт в видеофайл.
-    const isEnvelope =
-      chunk &&
-      typeof chunk === "object" &&
-      !Buffer.isBuffer(chunk) &&
-      !(chunk instanceof ArrayBuffer) &&
-      !ArrayBuffer.isView(chunk);
-    if (isEnvelope && chunk.kind === "audio") {
-      const buf = chunkToBuffer(chunk.buffer);
-      if (!buf) return;
-      if (!capture.audioStream) {
-        if (!capture.audioPartPath) return;
-        try {
-          capture.audioStream = fs.createWriteStream(capture.audioPartPath);
-        } catch (err) {
-          log.error("capture", `не открылся поток звука ${capture.audioPartPath}: ${err.message} [SR1001]`);
-          return;
-        }
-        capture.audioStream.on("error", (err) => {
-          log.error("capture", `ошибка записи звука: ${err.message} [SR1001]`);
-        });
-      }
-      capture.audioStream.write(buf);
-      armAutostop();
-      return;
-    }
-    if (!capture.stream) return;
-    const buf = isEnvelope ? chunkToBuffer(chunk.buffer) : chunkToBuffer(chunk);
-    if (!buf) return;
-    capture.stream.write(buf);
-    armAutostop();
-  });
+  ipcMain.handle("capture:chunk", (_e, chunk) => receiveChunk(chunk));
   ipcMain.handle("capture:finish", (_e, payload) => finishCapture(payload ?? {}));
-  ipcMain.handle("capture:abort", () => abortCapture());
+  ipcMain.handle("capture:abort", (_e,id) => abortCapture(id));
   ipcMain.handle("capture:screenshot", (_e, dataUrl) => saveScreenshot(dataUrl));
 
   ipcMain.handle("region:pick", (_e, payload) =>
@@ -2931,13 +2429,19 @@ function registerIpc() {
   });
   ipcMain.handle("capture:arm", (_e, target) => {
     if (capture.active) return { ok: false, reason: "recording" };
+    armEpoch++;
+    capture.audioTarget = capture.prewarmTarget = null;
     capture.target = target ?? null;
     return { ok: true };
   });
   // Заявка «следующий getDisplayMedia — только системный звук с экрана».
   // Нужна для записи окна: loopback на Windows выдаётся только экранному источнику.
   ipcMain.handle("capture:loopbackArm", (_e, payload) => {
-    capture.audioTarget = { displayId: payload?.displayId ?? null, at: Date.now() };
+    if (capture.active ? (capture.target?.kind!=="window" || !payload?.sessionId || payload.sessionId!==capture.session?.id)
+        : (capture.phase!=="idle" || payload?.sessionId || capture.target)) return {ok:false,reason:"session"};
+    armEpoch++;
+    capture.prewarmTarget=null;
+    capture.audioTarget = { displayId: payload?.displayId ?? null, sessionId:payload?.sessionId, at: Date.now() };
     return { ok: true };
   });
   ipcMain.handle("settings:get", () => {
@@ -2965,7 +2469,7 @@ function registerIpc() {
         onProgress: (progress) => mainWindow?.webContents.send("update:progress", progress),
       });
       if (result.ok) {
-        update.file = result.path;
+        update.file = result.path; update.digest=info.asset.sha256;
         log.info("update", `скачан ${path.basename(result.path)}${result.verified ? " (SHA-256 сверен)" : ""}`);
       } else {
         log.error("update", `скачать обновление не удалось: ${result.error}`);
@@ -2977,7 +2481,12 @@ function registerIpc() {
   });
   ipcMain.handle("update:install", async () => {
     if (!update.file) return { ok: false, error: "not downloaded" };
-    if (capture.active) return { ok: false, error: "recording" };
+    if (busy() || editorJobs.size) return {ok:false,error:"recording"};
+    if(!update.digest) return {ok:false,error:"missing checksum"};
+    const sum=createHash("sha256");
+    try {for await(const b of fs.createReadStream(update.file)) sum.update(b);}
+    catch {return {ok:false,error:"read failure"};}
+    if(sum.digest("hex")!==update.digest || busy() || editorJobs.size) return {ok:false,error:"file changed or busy"};
     if (process.platform === "darwin") {
       // macOS: открываем образ диска — программу перетаскивают в «Программы».
       const error = await shell.openPath(update.file);
@@ -3008,6 +2517,11 @@ function registerIpc() {
     }
   });
   ipcMain.handle("settings:set", async (_e, patch) => {
+    for (const field of ["outputDir","outputDirShots"]) {
+      const dir=patch?.[field];
+      if (dir && (typeof dir!=="string" || !path.isAbsolute(dir) || !chosenDirs.has(key(dir))))
+        return {ok:false,reason:"directory"};
+    }
     const next = await writeSettings(patch);
     let hotkeyErrors = [];
     if (patch && typeof patch === "object" && "hotkeys" in patch) hotkeyErrors = registerHotkeys();
@@ -3028,6 +2542,7 @@ function registerIpc() {
   });
   ipcMain.handle("library:list", () => listLibrary());
   ipcMain.handle("library:clear", () => clearLibrary());
+  ipcMain.handle("library:exportHigh",(_e,payload)=> exportHigh(payload));
   ipcMain.handle("library:trim", (_e, payload) => trimMedia(payload ?? {}));
   ipcMain.handle("library:snapshot", (_e, payload) => snapshotFromVideo(payload ?? {}));
   ipcMain.handle("library:delete", (_e, payload) => deleteMedia(payload ?? {}));
@@ -3094,6 +2609,7 @@ function registerIpc() {
       defaultPath: typeof current === "string" && current ? current : outputDir(),
     });
     if (result.canceled || !result.filePaths.length) return null;
+    chosenDirs.add(key(result.filePaths[0]));
     return result.filePaths[0];
   });
 
@@ -3107,7 +2623,10 @@ function registerIpc() {
   // Прогрев захвата: рендерер открывает getDisplayMedia заранее, обработчик
   // выше возьмёт источник из prewarmTarget.
   ipcMain.handle("capture:prewarm", (_e, payload) => {
-    capture.prewarmTarget = payload?.target ?? null;
+    if (capture.phase!=="idle" || capture.target || payload?.target?.kind!=="screen") return {ok:false};
+    armEpoch++;
+    capture.audioTarget=null;
+    capture.prewarmTarget = payload.target;
     return { ok: Boolean(capture.prewarmTarget) };
   });
   // Повторное нажатие клавиши «выделить и записать видео» при открытом оверлее
@@ -3156,6 +2675,7 @@ function registerIpc() {
       logPath: log.file(),
       logDir: log.dir(),
       crashDumps: CRASH_DUMPS_DIR,
+      isVisible: mainWindow?.isVisible()??true,
       ffmpeg: Boolean(ffmpegPath),
       ffmpegSource: ffmpegSource,
       hotkeys: settings.hotkeys ?? DEFAULT_SETTINGS.hotkeys,
@@ -3578,6 +3098,10 @@ app.whenReady().then(async () => {
       /* значок дока не критичен */
     }
   }
+  app.on("web-contents-created",(_e,contents)=>{
+    contents.setWindowOpenHandler(()=>({action:"deny"}));
+    contents.on("will-navigate",e=>e.preventDefault());
+  });
   log.init(app.getPath("userData"));
   log.info("app", `${app.getName()} ${app.getVersion()} · Electron ${process.versions.electron} · Node ${process.versions.node}`);
   log.info("app", `логи: ${log.file()}`);
@@ -3597,6 +3121,10 @@ app.whenReady().then(async () => {
     });
   }
   installDisplayMediaHandler();
+  screen.on("display-removed",(_e,display)=>displayChanged(display));
+  screen.on("display-metrics-changed",(_e,display,changed)=>{
+    if (changed.some(k=>["bounds","rotation","scaleFactor"].includes(k))) displayChanged(display);
+  });
   registerIpc();
   createTray();
   await syncAutostart();
@@ -3622,26 +3150,30 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin" || SELFTEST) app.quit();
 });
 
-// Любой настоящий выход (Cmd+Q, «Выход» в трее, установка обновления) не
-// должен перехватываться крестиком «спрятать в трей».
-app.on("before-quit", () => {
-  appQuitting = true;
+// Never exit in the middle of writing the final media packet.
+app.on("before-quit",(event)=>{
+  if(appQuitting) return;
+  if(!busy() && !editorJobs.size && !writingSettings) {appQuitting=true;return;}
+  event.preventDefault();
+  if(quittingAfterSave) return;
+  quittingAfterSave=true;
+  if(capture.active || capture.phase==="opening") mainWindow?.webContents.send("record:command","stop");
+  const started=Date.now();
+  const wait=setInterval(()=>{
+    if(!busy() && !editorJobs.size && !writingSettings) {
+      clearInterval(wait);
+      void settingsTask.finally(()=>{appQuitting=true;app.quit();});
+    } else if(capture.active && Date.now()-started>20000){
+      clearInterval(wait);quittingAfterSave=false;
+      log.warn("capture","Выход отменён: нет подтверждения остановки");
+      showMainWindow();
+    }
+  },150);
 });
-
-app.on("will-quit", () => {
-  globalShortcut.unregisterAll();
-  if (capture.stream) capture.stream.end();
-});
-
-// Падение не должно оставлять пользователя без объяснения: пишем в лог и,
-// если запись активна, отпускаем файловый поток, чтобы .part можно было починить.
-process.on("uncaughtException", (err) => {
-  log.error("app", `uncaughtException: ${err?.stack || err}`);
-  try {
-    if (capture.stream) capture.stream.end();
-  } catch {
-    /* уже закрыт */
-  }
+app.on("will-quit",()=>globalShortcut.unregisterAll());
+process.on("uncaughtException",err=>{
+  log.error("app",String(err.stack||err));
+  if(capture.active) captureFault(err);
 });
 
 process.on("unhandledRejection", (reason) => {

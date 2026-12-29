@@ -116,7 +116,7 @@ async function checkLatest({ fetch, current, platform = process.platform }) {
  * @returns {Promise<{ok: boolean, path?: string, verified?: boolean, error?: string}>}
  */
 async function downloadAsset({ fetch, asset, dir, onProgress }) {
-  if (!asset || !isTrustedUrl(asset.url)) return { ok: false, error: "untrusted url" };
+  if (!asset?.sha256 || !isTrustedUrl(asset.url)) return { ok: false, error: "untrusted url" };
   await fsp.mkdir(dir, { recursive: true });
   const target = path.join(dir, path.basename(asset.name));
   const part = `${target}.part`;
@@ -151,7 +151,7 @@ async function downloadAsset({ fetch, asset, dir, onProgress }) {
       return { ok: false, error: `size mismatch ${received}/${asset.size}` };
     }
     const digest = hash.digest("hex");
-    if (asset.sha256 && digest !== asset.sha256) {
+    if (digest !== asset.sha256) {
       await fsp.unlink(part).catch(() => {});
       return { ok: false, error: "checksum mismatch" };
     }

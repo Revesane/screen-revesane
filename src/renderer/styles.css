@@ -138,14 +138,14 @@ svg {
   padding: 0 16px;
 }
 
-/* Знак — скруглённый «пуск» с градиентной обводкой, рисуется inline-SVG. */
+/* Единая эмблема окна и приложения. */
 .brand-mark {
   width: 34px;
   height: 34px;
   flex: none;
-  filter: drop-shadow(0 0 8px rgb(var(--accent-rgb) / 0.55));
+  object-fit: contain;
+  filter: drop-shadow(0 2px 3px rgb(0 0 0 / 0.32));
 }
-.brand-mark svg { width: 34px; height: 34px; }
 
 .brand-name { font-size: 14px; font-weight: 650; letter-spacing: 0.1px; }
 .brand-ver { font-size: 11px; color: var(--muted); }
@@ -2001,3 +2001,5 @@ body.compact #view-compact {
 .mini-link svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .mini-link:hover { color: var(--txt); }
 .mini-last { flex: 1; min-width: 0; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+
+.fast-save-line { min-height:30px; cursor:pointer; gap:9px; }
